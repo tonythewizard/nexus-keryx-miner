@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/nexus-logo.svg" alt="Nexus Keryx Miner Logo" width="116" />
+</p>
+
 <h1 align="center">Nexus Keryx Miner (<code>nexus-keryx-miner</code>) — v0.0.5 (H18)</h1>
 
 <p align="center">

@@ -49,6 +49,8 @@ const ACTIONS: &[&str] = &[
     "pool_reorder",
     "stop",
     "restart",
+    "force_restart",
+    "pause",
     "shutdown",
 ];
 struct Bridge {
@@ -219,6 +221,7 @@ async fn confirmed(app: tauri::AppHandle, action: &str) -> Result<bool, String> 
     let text = match action {
         "stop" => "Stop mining and the AI service? Shutdown starts cooperatively and may escalate if a process does not exit.",
         "restart" => "Restart the miner using its current verified worker and configuration?",
+        "force_restart" => "Force restart the miner? Existing workers and GPU leases will be cleared before relaunch.",
         "shutdown" => "Force shutdown NEXUS? This may interrupt assigned AI work.",
         "gpu_select" => "Apply the new GPU ON/OFF setting and restart the miner? The restart is refused if AI work or submissions are unresolved. Turning OFF the last GPU stops mining AND the AI service. Turning a GPU ON starts the miner. No keeps the current setting.",
         "workload" => "Apply the new workload and restart the miner? The restart is refused if AI work or submissions are unresolved. Enabled GPUs will restart; with all GPUs OFF the workload is saved and mining remains stopped. No keeps the current workload.",
