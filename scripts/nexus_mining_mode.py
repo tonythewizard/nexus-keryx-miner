@@ -744,6 +744,7 @@ def activate_pool(pool_id: str, auto_restart: bool = False) -> dict:
         matched = next((p for p in current["pools"] if p["id"] == pool_id), None)
         if not matched:
             raise ValueError(f"Pool '{pool_id}' not found")
+        current["mode"] = "pool"
         current["active_pool_id"] = pool_id
         # Set active pool to priority 1, other pools follow
         matched["priority"] = 1
@@ -1041,6 +1042,15 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
 
     # --- Full System Restart (Both GPUs) ---
     # Step 1: Explicitly stop services that should be stopped or restarted
+    # Clear any stale pause state and wake SIGSTOP'd workers so SIGTERM is delivered cleanly.
+    try:
+        pause_file = _state_dir() / "miner_pause.json"
+        if pause_file.exists():
+            pause_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    for worker_name in ("nexus-live-cuda-worker", "nexus-live-vulkan-worker"):
+        subprocess.run(["/usr/bin/pkill", "-CONT", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
     for u in (unit, amd_unit):
         try:
             subprocess.run([systemctl, "--user", "stop", u], capture_output=True, text=True, timeout=10)
@@ -1170,6 +1180,32 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
         "amd_active": amd_started,
         "forced": force,
     }
+
+
+def stop_workers_only(force: bool = False) -> dict:
+    """Stop local mining workers without closing the desktop UI."""
+    try:
+        pause_file = _state_dir() / "miner_pause.json"
+        if pause_file.exists():
+            pause_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    known_workers = ("nexus-live-cuda-worker", "nexus-live-vulkan-worker")
+    for worker_name in known_workers:
+        subprocess.run(["/usr/bin/pkill", "-CONT", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
+        subprocess.run(["/usr/bin/pkill", "-15", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if not any(_is_worker_running(w) for w in known_workers):
+            break
+        if force and time.monotonic() > deadline - 2.0:
+            for worker_name in known_workers:
+                subprocess.run(["/usr/bin/pkill", "-9", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
+        time.sleep(0.2)
+    if any(_is_worker_running(w) for w in known_workers):
+        for worker_name in known_workers:
+            subprocess.run(["/usr/bin/pkill", "-9", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
+    return {"stopped": not any(_is_worker_running(w) for w in known_workers)}
 
 
 def main(argv: list[str]) -> int:

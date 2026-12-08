@@ -91,6 +91,14 @@ def action(name, value, confirmed=False):
             raise ValueError('Invalid setup value')
         return {'message': configure(name, value)}
     if name in ('stop', 'restart', 'shutdown'):
+        if name in ('stop', 'restart'):
+            import nexus_mining_mode
+            if nexus_mining_mode._is_unit_masked('nexus-v002-production.service'):
+                if name == 'stop':
+                    res = nexus_mining_mode.stop_workers_only(force=False)
+                    return {'message': 'Miner stopped cleanly (UI remains open)', 'stop': res}
+                res = nexus_mining_mode.restart_miner(force=False)
+                return {'message': 'Miner restarted with current H18 configuration', 'restart': res}
         from nexus_desktop_commands import controller_command
         subprocess.run(controller_command(name, ROOT, production_source()), check=True,
                        capture_output=True, timeout=5)

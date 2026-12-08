@@ -60,9 +60,17 @@ def main() -> int:
             raise RuntimeError("CUDA Driver API library is not resolved")
 
         exports = {line.split()[-1] for line in run("nm", "-D", "--defined-only", str(llama)).splitlines() if line.split()}
-        required = {"keryx_llama_generate_n", "keryx_llama_generate_traced_n"}
-        if not required.issubset(exports):
-            raise RuntimeError("inference wrapper lacks exact-byte prompt generation exports")
+        abi9_required = {"keryx_llama_generate_n", "keryx_llama_generate_traced_n"}
+        abi16_required = {
+            "keryx_llama_abi",
+            "keryx_llama_generate",
+            "keryx_llama_generate_traced",
+            "keryx_llama_seq_configure",
+            "keryx_llama_decision_rows",
+            "keryx_llama_tokenize",
+        }
+        if not (abi9_required.issubset(exports) or abi16_required.issubset(exports)):
+            raise RuntimeError("inference wrapper lacks required ABI9 length-aware or ABI16 H18 exports")
         _, llama_needed = dynamic_needed(llama)
         if "libcudart.so.12" not in llama_needed:
             raise RuntimeError("stock llama does not declare CUDA Runtime 12")
