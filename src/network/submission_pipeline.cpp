@@ -50,6 +50,10 @@ protowire::RpcBlock assemble_pom_winner(
   const auto &source_header = template_block.header();
   if (source_header.daascore() != winner.daa_score)
     throw std::invalid_argument("winner DAA does not match the template");
+  if ((consensus::h18_active(winner.daa_score) && !winner.walk_model) ||
+      (winner.walk_model && !winner.walk_model->matches(
+          winner.daa_score, winner.tier, winner.verification.generation)))
+    throw std::invalid_argument("winner model snapshot does not match the template");
   validate_h6_mining_fields(winner.daa_score, payout_address, extra_data,
                             source_header);
 

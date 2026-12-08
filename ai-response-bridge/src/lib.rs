@@ -862,8 +862,8 @@ mod traced_builder_tests {
   let encoded=trace.to_bytes();let body=seal_response(&opened.response_key,&request,&plain);let cid=[0;34];
   let mut out=vec![0u8;8192];let mut len=out.len();
   let call=|network,daa,out:&mut Vec<u8>,len:&mut usize|unsafe{nexus_ai_build_signed_traced_response(request.as_ptr(),secret.as_ptr(),cid.as_ptr(),daa,b"answer".as_ptr(),6,body.as_ptr(),body.len(),out.as_mut_ptr(),len,encoded.as_ptr(),encoded.len(),network)};
-  assert_eq!(call(0,u64::MAX,&mut out,&mut len),-10);assert_eq!(call(1,3499,&mut out,&mut len),-10);
-  assert_eq!(call(1,3500,&mut out,&mut len),0);out.truncate(len);
+  assert_eq!(call(0,u64::MAX,&mut out,&mut len),-10);assert_eq!(call(1,0,&mut out,&mut len),-10);
+  assert_eq!(call(1,1,&mut out,&mut len),0);out.truncate(len);
   let response=AiResponsePayload::deserialize(&out).unwrap();assert_eq!(response.trace,Some(trace));
   let mut answer=vec![0u8;8192];let mut n=answer.len();
   assert_eq!(unsafe{nexus_ai_verify_response_v2(out.as_ptr(),out.len(),request.as_ptr(),pk.as_ptr(),requester.as_ptr(),requester.len(),answer.as_mut_ptr(),&mut n)},0);
@@ -1010,4 +1010,451 @@ mod private_protocol_tests {
         let bomb = deflate(&vec![b'a'; MAX_DECOMPRESSED_PROMPT_LEN as usize + 1]);
         assert_eq!(decode_private_prompt(&bomb), vec![b'a'; MAX_DECOMPRESSED_PROMPT_LEN as usize]);
     }
+}
+
+/// Binds binary decision plaintext to the committed answer root and adds the
+/// official empty generated-token trailer before private response sealing.
+/// # Safety
+/// Caller provides valid disjoint spans and a writable output length.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_wrap_kev_answer(
+    answer: *const u8,
+    answer_len: usize,
+    commitment: *const u8,
+    commitment_len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() || !(13..=2045).contains(&answer_len) || commitment_len != 73 {
+        return -1;
+    }
+    let Ok(answer) = (unsafe { bytes(answer, answer_len) }) else { return -1 };
+    let Ok(raw) = (unsafe { bytes(commitment, commitment_len) }) else { return -1 };
+    let Some(trace) = keryx_inference::TraceCommitment::from_bytes(raw) else { return -2 };
+    let count = usize::from(answer[4]);
+    if &answer[..4] != b"KXDA" || count == 0 || answer.len() != 5 + count * 8
+        || trace.stage != trace_producer::STAGE_CHAIN || trace.n_prompt < 2
+        || trace.n_pos != trace.n_prompt || trace.n_prompt > 32768
+        || trace.tokens_root != Some(*blake3::hash(answer).as_bytes())
+    {
+        return -2;
+    }
+    let mut previous = None;
+    for word in answer[5..5 + count * 4].chunks_exact(4) {
+        let marker = u32::from_le_bytes(word.try_into().unwrap());
+        if marker >= trace.n_prompt - 1 || previous.is_some_and(|p| p >= marker) {
+            return -2;
+        }
+        previous = Some(marker);
+    }
+    if answer[5 + count * 4..].chunks_exact(4)
+        .any(|word| !f32::from_le_bytes(word.try_into().unwrap()).is_finite())
+    {
+        return -2;
+    }
+    let wrapped = keryx_verifiable_inference::answer::encode(answer, &[]);
+    let capacity = unsafe { *out_len };
+    unsafe { *out_len = wrapped.len() };
+    if out.is_null() || capacity < wrapped.len() {
+        return 2;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(wrapped.as_ptr(), out, wrapped.len()) };
+    0
+}
+
+#[cfg(test)]
+mod kev_answer_tests {
+    use super::*;
+
+    #[test]
+    fn wraps_only_the_canonical_committed_decision() {
+        let mut answer = b"KXDA\x01".to_vec();
+        answer.extend_from_slice(&0u32.to_le_bytes());
+        answer.extend_from_slice(&0.5f32.to_le_bytes());
+        let commitment = keryx_inference::TraceCommitment {
+            stage: trace_producer::STAGE_CHAIN,
+            trace_root: [1; 32],
+            n_prompt: 2,
+            n_pos: 2,
+            tokens_root: Some(*blake3::hash(&answer).as_bytes()),
+        }.to_bytes();
+        let mut output = [0; 32];
+        let mut length = output.len();
+        let invoke = |answer: &[u8], output: &mut [u8], length: &mut usize| unsafe {
+            nexus_ai_wrap_kev_answer(answer.as_ptr(), answer.len(), commitment.as_ptr(),
+                                   commitment.len(), output.as_mut_ptr(), length)
+        };
+        assert_eq!(invoke(&answer, &mut output, &mut length), 0);
+        let (body, tokens) = keryx_verifiable_inference::answer::decode(&output[..length]).unwrap();
+        assert_eq!(body, answer.as_slice());
+        assert!(tokens.is_empty());
+        answer[9] ^= 1;
+        assert_eq!(invoke(&answer, &mut output, &mut length), -2);
+    }
+}
+
+/// Commits a native Kev-4B attention trace. The position and sequence geometry
+/// are fixed by the H18 Tier 0 manifest. C++ supplies the raw trace hashes.
+/// # Safety
+/// Caller provides valid disjoint spans and a writable 73-byte commitment.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_commit_kev_trace(
+    positions: u32,
+    leaves: *const u8,
+    leaves_len: usize,
+    sequence: *const u8,
+    sequence_len: usize,
+    answer: *const u8,
+    answer_len: usize,
+    commitment: *mut u8,
+) -> i32 {
+    const POSITION_LEAVES: usize = 563;
+    const SEQUENCE_LEAVES: usize = 2304;
+    if !(2..=32768).contains(&positions)
+        || leaves_len != positions as usize * POSITION_LEAVES * 32
+        || sequence_len != SEQUENCE_LEAVES * 32
+        || !(13..=2045).contains(&answer_len)
+        || commitment.is_null()
+    {
+        return -1;
+    }
+    let Ok(leaves) = (unsafe { h15_bridge::view(leaves.cast::<[u8; 32]>(), leaves_len / 32, leaves_len / 32) }) else {
+        return -1;
+    };
+    let Ok(sequence) = (unsafe { h15_bridge::view(sequence.cast::<[u8; 32]>(), SEQUENCE_LEAVES, SEQUENCE_LEAVES) }) else {
+        return -1;
+    };
+    let Ok(answer_data) = (unsafe { bytes(answer, answer_len) }) else { return -1 };
+    use keryx_verifiable_inference::{merkle::b3_root, seq::trace_root};
+    let position_roots: Vec<_> = leaves.chunks_exact(POSITION_LEAVES).map(b3_root).collect();
+    let trace = keryx_inference::TraceCommitment {
+        stage: trace_producer::STAGE_CHAIN,
+        trace_root: trace_root(&b3_root(&position_roots), &b3_root(sequence)),
+        n_prompt: positions,
+        n_pos: positions,
+        tokens_root: Some(*blake3::hash(answer_data).as_bytes()),
+    }.to_bytes();
+    if trace.len() != 73 {
+        return -2;
+    }
+    let mut wrapped = [0; 2053];
+    let mut size = wrapped.len();
+    let checked = unsafe {
+        nexus_ai_wrap_kev_answer(answer, answer_len, trace.as_ptr(), trace.len(),
+                               wrapped.as_mut_ptr(), &mut size)
+    };
+    if checked != 0 {
+        return checked;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(trace.as_ptr(), commitment, trace.len()) };
+    0
+}
+
+/// Records the exact native decision replay data under the request hash.
+/// A null record argument looks up the original response ID after a restart.
+/// Optionally returns the validated replay record in a bridge-owned buffer.
+/// # Safety
+/// Spans must be valid and disjoint. The fixed request hash and recovered
+/// response ID cover 32 readable and 64 writable bytes respectively.
+/// If non-null, recovered_record must be a writable Buffer slot, freed with
+/// nexus_h15_buffer_free.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_kev_replay_record(
+    directory: *const u8,
+    directory_len: usize,
+    request: *const u8,
+    record: *const u8,
+    record_len: usize,
+    recovered_id: *mut u8,
+    recovered_record: *mut h15_bridge::Buffer,
+) -> i32 {
+    const CAP: usize = 70 << 20;
+    if directory_len == 0 || directory_len > 4096 || record_len > CAP
+        || (record.is_null() && (record_len != 0 || recovered_id.is_null()))
+        || (!record.is_null() && !recovered_record.is_null())
+    {
+        return -1;
+    }
+    let Ok(path) = (unsafe { bytes(directory, directory_len) }) else { return -1 };
+    let Ok(path) = std::str::from_utf8(path) else { return -1 };
+    let Ok(request) = (unsafe { bytes(request, 32) }) else { return -1 };
+    let dir = std::path::Path::new(path);
+    let id = hex::encode(request);
+    let check = |data: &[u8]| {
+        let Some(header) = data.get(..96) else { return false };
+        if &header[..4] != b"NXKR"
+            || !header[4..68].iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+        {
+            return false;
+        }
+        let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
+        let (positions, signed_len, answer_len) = (word(84), word(88), word(92));
+        if !(2..=32768).contains(&positions) || signed_len == 0 || signed_len > 1 << 20
+            || !(13..=2045).contains(&answer_len)
+        {
+            return false;
+        }
+        let Some(signed) = data.get(96..96 + signed_len) else { return false };
+        // A canonical, input-free AiResponse transaction has fixed fields
+        // through its payload length. Bind the stored response ID to its bytes.
+        let mut tx_prefix = [0u8; 62];
+        tx_prefix[26] = 4;
+        tx_prefix[54..].copy_from_slice(&(signed_len as u64).to_le_bytes());
+        let hash = Blake2bParams::new().hash_length(32).key(b"TransactionID")
+            .to_state().update(&tx_prefix).update(signed).finalize();
+        if hex::encode(hash.as_bytes()).as_bytes() != &header[4..68] {
+            return false;
+        }
+        let Some(response) = AiResponsePayload::deserialize(signed) else { return false };
+        let Some(trace) = response.trace else { return false };
+        if response.request_hash != request || trace.n_pos as usize != positions
+            || trace.n_prompt != trace.n_pos || response.private_body.is_none()
+        {
+            return false;
+        }
+        let Some(answer) = data.get(96 + signed_len..96 + signed_len + answer_len) else { return false };
+        let markers = usize::from(answer[4]);
+        data.len() == 96 + signed_len + answer_len
+            + positions * (8 + 563 * 32) + 2304 * 32 + (markers + 1) * 2048
+            && trace.tokens_root.as_ref() == Some(blake3::hash(answer).as_bytes())
+    };
+    let digest_for = |payload: &[u8]| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(request);
+        hash.update(payload);
+        hash.finalize()
+    };
+    if record.is_null() {
+        let data = match trace_audit_store::read_replay_record(dir, &id, (CAP + 32) as u64) {
+            Ok(None) => return 1,
+            Ok(Some(data)) => data,
+            Err(_) => return -2,
+        };
+        let Some((digest, payload)) = data.split_at_checked(32) else { return -2 };
+        if !check(payload) || payload.len() > CAP || digest_for(payload).as_bytes() != digest {
+            return -2;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(payload[4..68].as_ptr(), recovered_id, 64) };
+        if !recovered_record.is_null()
+            && unsafe { h15_bridge::output_bounded(payload.to_vec(), recovered_record, CAP) }.is_err()
+        {
+            return -2;
+        }
+        return 0;
+    }
+    let Ok(payload) = (unsafe { bytes(record, record_len) }) else { return -1 };
+    if !check(payload) {
+        return -1;
+    }
+    let mut data = Vec::with_capacity(32 + payload.len());
+    data.extend_from_slice(digest_for(payload).as_bytes());
+    data.extend_from_slice(payload);
+    match trace_audit_store::persist_replay_record(dir, &id, &data) {
+        Ok(()) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// Check the response and path of an unsigned dense or compressed attention phase.
+/// # Safety
+/// Each pointer must cover its declared span. The response covers 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_attention_phase_matches(
+    body: *const u8, body_len: usize, response: *const u8,
+    path: *const u64, path_len: usize,
+) -> i32 {
+    use keryx_verifiable_inference::opening::{attn_phase, MAX_BODY_LEN};
+    if !(33..=MAX_BODY_LEN - 33).contains(&body_len) || path_len > u8::MAX as usize {
+        return 0;
+    }
+    let Ok(body) = (unsafe { bytes(body, body_len) }) else { return 0 };
+    let Ok(response) = (unsafe { bytes(response, 32) }) else { return 0 };
+    let path = if path_len == 0 {
+        &[]
+    } else {
+        if path.is_null() || !path.is_aligned() {
+            return 0;
+        }
+        unsafe { std::slice::from_raw_parts(path, path_len) }
+    };
+    i32::from(&body[1..33] == response && attn_phase(body).is_some_and(|(actual, _)| actual == path))
+}
+
+/// Sign a seed-bound H18 decision opening previously verified by the pinned node
+/// verifier. The wallet key stays inside the caller and this in-process bridge.
+/// # Safety
+/// All spans must be valid and disjoint. The four fixed inputs cover 32 bytes
+/// each. The output length initially contains the writable output capacity.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_sign_kev_opening(
+    secret: *const u8,
+    escrow: *const u8,
+    response_id: *const u8,
+    seed_block: *const u8,
+    body: *const u8,
+    body_len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    unsafe { nexus_ai_sign_kev_piece(secret, escrow, response_id, seed_block,
+                                      body, body_len, out, out_len, 16) }
+}
+
+/// Sign an H18 audit body that has already passed the official verifier.
+/// # Safety
+/// The same pointer and length requirements as `nexus_ai_sign_kev_opening` apply.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_sign_kev_piece(
+    secret: *const u8,
+    escrow: *const u8,
+    response_id: *const u8,
+    seed_block: *const u8,
+    body: *const u8,
+    body_len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+    piece: u8,
+) -> i32 {
+    use keryx_verifiable_inference::opening::{MAX_BODY_LEN, SIGNATURE_LEN, VERSION_SEEDED};
+    const ENVELOPE_OVERHEAD: usize = 33;
+    if !(34..=MAX_BODY_LEN - ENVELOPE_OVERHEAD).contains(&body_len) || out_len.is_null() {
+        return -1;
+    }
+    let Ok(body) = (unsafe { bytes(body, body_len) }) else { return -1 };
+    let Ok(secret) = (unsafe { bytes(secret, 32) }) else { return -1 };
+    let Ok(escrow) = (unsafe { bytes(escrow, 32) }) else { return -1 };
+    let Ok(response_id) = (unsafe { bytes(response_id, 32) }) else { return -1 };
+    let Ok(seed_block) = (unsafe { bytes(seed_block, 32) }) else { return -1 };
+    let body_piece = match body[0] {
+        3 | 7 | 15 | 17 | 18 => 1,
+        5 | keryx_verifiable_inference::opening::VERSION_ATTN_COMP
+            if keryx_verifiable_inference::opening::attn_phase(body).is_some() => 2,
+        6 => 4,
+        8 => 8,
+        9 => 16,
+        _ => return -2,
+    };
+    if body_piece != piece || &body[1..33] != response_id {
+        return -2;
+    }
+    let capacity = unsafe { *out_len };
+    let required = body.len() + ENVELOPE_OVERHEAD + SIGNATURE_LEN;
+    unsafe { *out_len = required };
+    if out.is_null() || capacity < required {
+        return 2;
+    }
+    let mut seeded = Vec::with_capacity(body.len() + ENVELOPE_OVERHEAD);
+    seeded.push(VERSION_SEEDED);
+    seeded.extend_from_slice(response_id);
+    seeded.extend_from_slice(seed_block);
+    seeded.push(body[0]);
+    seeded.extend_from_slice(&body[33..]);
+    let Ok(output) = h15_service::signing(secret.try_into().unwrap(), &seeded) else { return -2 };
+    if &output[seeded.len()..seeded.len() + 32] != escrow {
+        return -2;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(output.as_ptr(), out, required) };
+    0
+}
+
+#[cfg(test)]
+mod kev_signing_tests {
+    use super::*;
+    use keryx_verifiable_inference::opening::SignedPayload;
+
+    #[test]
+    fn signs_only_the_requested_response_and_escrow_under_the_explicit_seed_block() {
+        let secret = [11; 32];
+        let escrow = escrow_pubkey_of(&secret).unwrap();
+        let response = [19; 32];
+        let seed = [29; 32];
+        let mut body = vec![9];
+        body.extend_from_slice(&response);
+        body.extend_from_slice(&[42, 43]);
+        let invoke = |response: &[u8; 32], escrow: &[u8; 32], out: &mut [u8], len: &mut usize| unsafe {
+            nexus_ai_sign_kev_opening(secret.as_ptr(), escrow.as_ptr(), response.as_ptr(),
+                                      seed.as_ptr(), body.as_ptr(), body.len(), out.as_mut_ptr(), len)
+        };
+        let mut output = [0; 164];
+        let mut length = 0;
+        assert_eq!(invoke(&response, &escrow, &mut output, &mut length), 2);
+        assert_eq!(length, output.len());
+        assert_eq!(invoke(&[0; 32], &escrow, &mut output, &mut length), -2);
+        assert_eq!(invoke(&response, &[0; 32], &mut output, &mut length), -2);
+        assert_eq!(output, [0; 164]);
+        assert_eq!(invoke(&response, &escrow, &mut output, &mut length), 0);
+        let signed = SignedPayload::split(&output).unwrap();
+        assert_eq!(signed.body[0], 4);
+        assert_eq!(signed.body[1..33], response);
+        assert_eq!(signed.body[33..65], seed);
+        assert_eq!(signed.body[65..], [9, 42, 43]);
+        assert_eq!(signed.escrow_pubkey, escrow);
+        let verify = |body: &[u8]| {
+            let hash = trace_producer::opening_signature_message(body);
+            Secp256k1::verification_only().verify_schnorr(
+                &Signature::from_slice(&signed.signature).unwrap(),
+                &Message::from_digest_slice(&hash).unwrap(),
+                &XOnlyPublicKey::from_slice(&escrow).unwrap(),
+            )
+        };
+        assert!(verify(signed.body).is_ok());
+        let mut altered = signed.body.to_vec();
+        altered[33] ^= 1;
+        assert!(verify(&altered).is_err());
+    }
+}
+
+/// Compute the compact Merkle roots needed to open one position of a Kev-4B trace.
+/// # Safety
+/// All spans must be valid and disjoint. The output holds positions + 2 hashes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_kev_replay_roots(
+    positions: u32,
+    leaves: *const u8,
+    leaves_len: usize,
+    sequence: *const u8,
+    sequence_len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    const POSITION_LEAVES: usize = 563;
+    const SEQUENCE_LEAVES: usize = 2304;
+    if !(2..=32768).contains(&positions)
+        || leaves_len != positions as usize * POSITION_LEAVES * 32
+        || sequence_len != SEQUENCE_LEAVES * 32
+        || out_len != (positions as usize + 2) * 32
+        || out.is_null()
+    {
+        return -1;
+    }
+    let Ok(leaves) = (unsafe { h15_bridge::view(leaves.cast::<[u8; 32]>(), leaves_len / 32, leaves_len / 32) }) else {
+        return -1;
+    };
+    let Ok(sequence) = (unsafe { h15_bridge::view(sequence.cast::<[u8; 32]>(), SEQUENCE_LEAVES, SEQUENCE_LEAVES) }) else {
+        return -1;
+    };
+    use keryx_verifiable_inference::{merkle::b3_root, seq::trace_root};
+    let position_roots: Vec<_> = leaves.chunks_exact(POSITION_LEAVES).map(b3_root).collect();
+    let sequence_root = b3_root(sequence);
+    let combined = trace_root(&b3_root(&position_roots), &sequence_root);
+    let output = unsafe { std::slice::from_raw_parts_mut(out.cast::<[u8; 32]>(), positions as usize + 2) };
+    output[..positions as usize].copy_from_slice(&position_roots);
+    output[positions as usize] = sequence_root;
+    output[positions as usize + 1] = combined;
+    0
+}
+
+/// Compute the consensus draw for an audit's seed block and response.
+/// # Safety
+/// All three pointers cover valid, disjoint 32-byte buffers.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_ai_audit_draw_seed(
+    block: *const u8, response: *const u8, output: *mut u8,
+) -> i32 {
+    let Ok(block) = (unsafe { bytes(block, 32) }) else { return -1 };
+    let Ok(response) = (unsafe { bytes(response, 32) }) else { return -1 };
+    if output.is_null() { return -1; }
+    let seed = trace_producer::trace_seed(block.try_into().unwrap(), response.try_into().unwrap());
+    unsafe { std::ptr::copy_nonoverlapping(seed.as_ptr(), output, 32) };
+    0
 }

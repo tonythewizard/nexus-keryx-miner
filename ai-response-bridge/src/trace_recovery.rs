@@ -124,12 +124,12 @@ impl PendingAttention<'_> {
         if n==0 || n!=self.accepted_blocks.len() || self.path.len()>n {
             return Err("inconsistent attention phase state; preserve trace");
         }
-        let last=keryx_verifiable_inference::opening::AttnOpening::decode(&self.bodies[n-1])
+        let (last_path, partials)=keryx_verifiable_inference::opening::attn_phase(&self.bodies[n-1])
             .ok_or("malformed attention phase; preserve trace")?;
-        if last.path.len()+1!=n || !self.path.starts_with(&last.path) {
+        if last_path.len()+1!=n || !self.path.starts_with(&last_path) {
             return Err("attention path not reconciled; preserve trace");
         }
-        if self.path.len()+1!=n || last.partials.is_empty() {return Ok(None);}
+        if self.path.len()+1!=n || partials.is_empty() {return Ok(None);}
         Ok(self.accepted_blocks[n-1].as_ref())
     }
 }
@@ -177,6 +177,45 @@ mod tests {
         assert_eq!(retain_pending_trace(120,100,Some(drawn)),Ok(true));
         assert_eq!(retain_pending_trace(121,100,Some(drawn)),Ok(false));
     }
+    #[test]
+    fn compressed_attention_continues_and_restores_only_at_the_recorded_depth() {
+        use keryx_verifiable_inference::opening::{self, CompAttnOpening};
+        let encode = |path, partials| CompAttnOpening {
+            path, partials, ..Default::default()
+        }.encode();
+        let root = encode(vec![], vec![7; 8]);
+        let child = encode(vec![2], vec![9; 8]);
+        assert_eq!(opening::attn_phase(&child), Some((vec![2], vec![9; 8])));
+        let matches = |response: &[u8; 32], path: &[u64]| unsafe {
+            crate::nexus_ai_attention_phase_matches(
+                child.as_ptr(), child.len(), response.as_ptr(), path.as_ptr(), path.len(),
+            )
+        };
+        assert_eq!(matches(&[0; 32], &[2]), 1);
+        assert_eq!(matches(&[0; 32], &[1]), 0);
+        assert_eq!(matches(&[1; 32], &[2]), 0);
+        let seeded = opening::seeded(&child, &[3; 32]).unwrap();
+        assert_eq!(opening::attn_path(&seeded), Some(vec![2]));
+        assert!(opening::attn_phase(&child[..child.len() - 1]).is_none());
+
+        let accepted = [Some([1; 32]), Some([2; 32])];
+        let bodies = [root, child.clone()];
+        let phase = PendingAttention {
+            bodies: &bodies, accepted_blocks: &accepted, path: &[2], deadline_daa: 120,
+        };
+        assert_eq!(phase.awaiting_draw(), Ok(Some(&[2; 32])));
+        assert_eq!(PendingAttention { path: &[2, 1], ..phase }.awaiting_draw(), Ok(None));
+        assert!(PendingAttention { path: &[1], ..phase }.awaiting_draw().is_err());
+        assert!(PendingAttention {
+            bodies: &bodies[1..], accepted_blocks: &accepted[1..], ..phase
+        }.awaiting_draw().is_err());
+
+        let mut built = BuiltPhase::default();
+        assert!(built.park([3; 32], vec![1], child.clone()).is_err());
+        built.park([3; 32], vec![2], child.clone()).unwrap();
+        assert_eq!(built.take([3; 32], &[2]), Some(child));
+    }
+
     #[test]
     fn unaccepted_reorged_and_final_phases_do_not_wait_for_a_child() {
         let bodies=vec![body(vec![],8)];let unknown=[None];
@@ -291,7 +330,7 @@ pub struct BuiltPhase {phase:Option<(Hash,Vec<u64>,Vec<u8>)>}
 impl BuiltPhase {
     pub fn park(&mut self,seed:Hash,path:Vec<u64>,body:Vec<u8>)->Result<(),&'static str>{
         if body.len().saturating_add(33)>keryx_verifiable_inference::opening::MAX_BODY_LEN
-            || keryx_verifiable_inference::opening::AttnOpening::decode(&body).is_none_or(|o|o.path!=path)
+            || keryx_verifiable_inference::opening::attn_phase(&body).is_none_or(|(body_path, _)|body_path!=path)
         {return Err("invalid cached attention phase");}
         self.phase=Some((seed,path,body));Ok(())
     }

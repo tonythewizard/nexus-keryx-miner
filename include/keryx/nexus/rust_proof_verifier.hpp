@@ -77,11 +77,7 @@ class RustProofVerifier {
     try {
       if(context.size()!=225 || trace.size()!=28+257*1024+256*8 || proof.empty() || proof.size()>2*1024*1024)
         throw std::runtime_error("invalid bounded verifier input dimensions");
-#ifdef _WIN32
-      if(!process_)process_=std::make_unique<platform::WindowsVerifierProcess>(std::filesystem::u8path(executable_));
-#else
-      if(!pid_)start();
-#endif
+      ensure_started();
       if(++sequence_==0)throw std::runtime_error("verification sequence exhausted");
       deadline_=std::chrono::steady_clock::now()+std::chrono::seconds(30);
       std::array<std::uint8_t,28> header{'N','X','V','R'};
@@ -107,7 +103,127 @@ class RustProofVerifier {
       return {cpu/1.0e6,std::move(summary)};
     } catch(...) {reset();failed_=true;throw;}
   }
+  std::vector<std::uint8_t> render_decision(
+      const consensus::Hash &request, std::span<const std::uint8_t> plaintext) {
+    if (plaintext.empty() || plaintext.size() > (1U << 20))
+      throw std::invalid_argument("invalid bounded decision plaintext length");
+    return request_decision_plan({'N','X','K','P'}, request, plaintext, 5, (1U << 20) + (16U << 10));
+  }
+
+  std::vector<std::uint8_t> kev_manifest_plan(std::span<const std::uint8_t> manifest) {
+    if (manifest.empty() || manifest.size() > (1U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B manifest length");
+    constexpr std::size_t layout_bytes = 800;
+    return request_decision_plan({'N','X','K','M'}, manifest, {}, layout_bytes, layout_bytes);
+  }
+
+  std::vector<std::uint8_t> kev_residual(
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, bool build) {
+    if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (2U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B residual request");
+    return request_decision_plan({'N','X','R',build ? std::uint8_t{'B'} : std::uint8_t{'P'}},
+                                 manifest, frame, 5, build ? 112U << 10 : 256);
+  }
+
+  std::vector<std::uint8_t> kev_recurrent(
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, bool build) {
+    if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (8U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B recurrent request");
+    return request_decision_plan({'N','X','Q',build ? std::uint8_t{'B'} : std::uint8_t{'P'}},
+                                 manifest, frame, 5, build ? 112U << 10 : 512);
+  }
+
+  std::vector<std::uint8_t> kev_attention(
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, bool build) {
+    if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (8U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B attention request");
+    return request_decision_plan({'N','X','A',build ? std::uint8_t{'B'} : std::uint8_t{'P'}},
+                                 manifest, frame, 5, build ? 112U << 10 : 512);
+  }
+
+  enum class KevTracePhase { Captures, Weights, Build };
+  std::vector<std::uint8_t> kev_trace(
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, KevTracePhase phase) {
+    if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (8U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B trace request");
+    const auto suffix = phase == KevTracePhase::Captures ? 'P' : phase == KevTracePhase::Weights ? 'F' : 'B';
+    return request_decision_plan({'N','X','T',static_cast<std::uint8_t>(suffix)}, manifest, frame, 5,
+                                 phase == KevTracePhase::Build ? 4 * (112U << 10) : 1024);
+  }
+
+  void verify_signed_decision(std::span<const std::uint8_t> capture) {
+    if (failed_) reset();
+    try {
+      if (capture.size() < 212 || capture.size() > (112U << 10) + 308)
+        throw std::invalid_argument("invalid signed decision capture length");
+      ensure_started();
+      if (++sequence_ == 0) throw std::runtime_error("verification sequence exhausted");
+      deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      std::array<std::uint8_t, 28> header{'N','X','K','S'};
+      le(header, 4, 1, 4);
+      le(header, 8, sequence_, 8);
+      le(header, 16, capture.size(), 4);
+      transfer(write_, header.data(), header.size(), true);
+      transfer(write_, capture.data(), capture.size(), true);
+      std::array<std::uint8_t, 52> reply{};
+      transfer(read_, reply.data(), reply.size(), false);
+      const auto digest = consensus::blake3_hash(capture);
+      if (std::string_view(reinterpret_cast<char *>(reply.data()), 4) != "NXKV" ||
+          get(reply, 4, 4) != 1 || get(reply, 8, 8) != sequence_ || get(reply, 16, 4) != 0 ||
+          !std::equal(digest.begin(), digest.end(), reply.begin() + 20))
+        throw std::runtime_error("official verifier did not accept the bound signed decision");
+    } catch (...) {
+      reset();
+      failed_ = true;
+      throw;
+    }
+  }
  private:
+  std::vector<std::uint8_t> request_decision_plan(
+      const std::array<std::uint8_t, 4> &kind, std::span<const std::uint8_t> context,
+      std::span<const std::uint8_t> plaintext, std::size_t min_size, std::size_t max_size) {
+    if (failed_) reset();
+    try {
+      ensure_started();
+      if (++sequence_ == 0) throw std::runtime_error("verification sequence exhausted");
+      deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      std::array<std::uint8_t, 28> header{};
+      std::copy(kind.begin(), kind.end(), header.begin());
+      le(header, 4, 1, 4);
+      le(header, 8, sequence_, 8);
+      le(header, 16, context.size(), 4);
+      le(header, 20, plaintext.size(), 4);
+      transfer(write_, header.data(), header.size(), true);
+      transfer(write_, context.data(), context.size(), true);
+      if (!plaintext.empty()) transfer(write_, plaintext.data(), plaintext.size(), true);
+      std::array<std::uint8_t, 56> reply{};
+      transfer(read_, reply.data(), reply.size(), false);
+      std::vector<std::uint8_t> input(context.begin(), context.end());
+      input.insert(input.end(), plaintext.begin(), plaintext.end());
+      const auto digest = consensus::blake3_hash(input);
+      const auto length = get(reply, 52, 4);
+      if (std::string_view(reinterpret_cast<char *>(reply.data()), 4) != "NXKA" ||
+          get(reply, 4, 4) != 1 || get(reply, 8, 8) != sequence_ || get(reply, 16, 4) != 0 ||
+          !std::equal(digest.begin(), digest.end(), reply.begin() + 20) ||
+          length < min_size || length > max_size)
+        throw std::runtime_error("official verifier did not return a bound decision plan");
+      std::vector<std::uint8_t> plan(length);
+      transfer(read_, plan.data(), plan.size(), false);
+      return plan;
+    } catch (...) {
+      reset();
+      failed_ = true;
+      throw;
+    }
+  }
+
+  void ensure_started() {
+#ifdef _WIN32
+    if(!process_)process_=std::make_unique<platform::WindowsVerifierProcess>(std::filesystem::u8path(executable_));
+#else
+    if(!pid_)start();
+#endif
+  }
   template<class T>static void le(T &v,std::size_t p,std::uint64_t x,unsigned n){for(unsigned i=0;i<n;++i)v[p+i]=x>>(8*i);}
   template<class T>static std::uint64_t get(const T &v,std::size_t p,unsigned n){std::uint64_t x=0;for(unsigned i=0;i<n;++i)x|=std::uint64_t(v[p+i])<<(8*i);return x;}
 #ifndef _WIN32

@@ -1,3 +1,4 @@
+#include "keryx/nexus/consensus/pom_v4.hpp"
 #include "keryx/nexus/ai_service.hpp"
 #include "keryx/nexus/strike_monitor.hpp"
 #include "keryx/nexus/escrow_watcher.hpp"
@@ -21,9 +22,11 @@ void append_le(std::vector<std::uint8_t> &v, std::uint64_t n, unsigned bytes) {
 std::string hex(std::span<const std::uint8_t> v) {
   return hex_encode(v.data(), v.size());
 }
-protowire::RpcTransaction request(std::span<const std::uint8_t> prompt) {
+protowire::RpcTransaction request(std::span<const std::uint8_t> prompt,
+    std::span<const std::uint8_t> decision_model = {}, std::uint32_t max_tokens = 128) {
   std::vector<std::uint8_t> payload(32, 0x42);
-  append_le(payload, 128, 4); append_le(payload, 20'000'000, 8); append_le(payload, min_priority_fee, 8);
+  if (!decision_model.empty()) std::copy(decision_model.begin(), decision_model.end(), payload.begin());
+  append_le(payload, max_tokens, 4); append_le(payload, 20'000'000, 8); append_le(payload, min_priority_fee, 8);
   payload.insert(payload.end(), prompt.begin(), prompt.end());
   protowire::RpcTransaction tx;
   tx.set_subnetworkid(std::string(request_subnetwork));
@@ -79,6 +82,19 @@ int main(int argc, char **argv) {
     throw std::runtime_error("private recipient assignment classification failed");
   if(classify_assignment(*priv,service_identity,own_key,0,{})!=Assignment::PrivateRecipient)
     throw std::runtime_error("private recipient must remain assigned when current provider window is empty");
+
+  const auto h18 = keryx::nexus::consensus::h18_activation_daa;
+  for (const auto &model : {kev_4b_model_id, glide_9b_model_id}) {
+    auto decision_tx = request(private_bytes, model, 0);
+    const auto decision = parse_request(decision_tx, h18, &why);
+    if (!decision || !decision->is_private || !decision->is_decision ||
+        classify_assignment(*decision, service_identity, own_key, 0, {}) != Assignment::PrivateRecipient ||
+        parse_request(decision_tx, h18 - 1, &why) ||
+        parse_request(request(private_bytes, model, 1), h18, &why))
+      throw std::runtime_error("H18 decision request admission mismatch: " + why);
+  }
+  if (parse_request(request(private_bytes, {}, 0), h18, &why))
+    throw std::runtime_error("zero-token chat request unexpectedly admitted");
 
   auto pre_h8_a = parse_request(pub, mainnet_request_txid_gate_daa - 1, &why);
   auto changed_payload = pub;

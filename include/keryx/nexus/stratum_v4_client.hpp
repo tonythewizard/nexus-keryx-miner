@@ -1,4 +1,5 @@
 #pragma once
+#include "keryx/nexus/walk_model_snapshot.hpp"
 
 #include <array>
 #include <atomic>
@@ -126,11 +127,31 @@ struct StratumChallenge {
   std::string nonce_hex;
   std::chrono::steady_clock::time_point received_at{};
 };
+// Accessed under the Stratum client's mutex.
+struct PoolAiReplayYield {
+  std::string yieldable_replay_model;
+  unsigned yield_count{};
+  bool yield_requested{};
+
+  std::chrono::milliseconds request_wait(
+      std::string_view model, std::chrono::milliseconds normal_wait) {
+    if (yieldable_replay_model.empty() || model != yieldable_replay_model ||
+        yield_count >= 2)
+      return normal_wait;
+    yield_requested = true;
+    return std::chrono::seconds(20);
+  }
+};
+
 struct PoolAiMessage {
   std::string scope, wire;
   std::chrono::steady_clock::time_point received_at;
   std::string method;
   std::optional<std::uint64_t> request_id;
+  std::optional<std::chrono::steady_clock::time_point> busy_deadline;
+  std::uint64_t job_daa{};
+  unsigned yield_count{};
+  std::uint64_t connection_epoch{};
 };
 
 struct VerifiedPoolShare {
@@ -153,6 +174,7 @@ struct VerifiedPoolShare {
   std::string opoi_tag_hex;
   std::string ipfs_cid;
   std::vector<std::uint8_t> pom_proof_borsh;
+  std::shared_ptr<const WalkModelSnapshot> walk_model{};
 };
 
 struct PendingShareRecord {
@@ -168,6 +190,9 @@ struct PendingShareRecord {
   bool satisfies_network_target{false};
   bool was_b64{false};
   std::chrono::steady_clock::time_point sent_at{};
+  std::chrono::steady_clock::time_point submit_started_at{};
+  std::chrono::steady_clock::time_point write_started_at{};
+  std::chrono::steady_clock::time_point write_completed_at{};
 };
 
 struct StratumTelemetrySnapshot {
@@ -181,6 +206,7 @@ struct StratumTelemetrySnapshot {
   std::uint64_t accepted_shares{0};
   std::uint64_t rejected_shares{0};
   std::uint64_t stale_shares{0};
+  std::uint64_t stale_share_replies{0};
   std::uint64_t duplicate_shares{0};
   std::uint64_t low_diff_shares{0};
   std::uint64_t blocks_submitted{0};
@@ -219,7 +245,8 @@ public:
 
   // Synchronous step helpers for deterministic unit/integration tests and background loop
   bool connect_and_handshake_once();
-  bool process_inbound_line(std::string_view line);
+  bool process_inbound_line(std::string_view line,
+                            std::chrono::steady_clock::time_point read_at = {});
 
   std::optional<StratumPoolJob> current_job() const;
   bool is_job_current(std::uint64_t generation, std::string_view job_id) const;
@@ -235,7 +262,8 @@ public:
                                  std::string_view nonce_hex,
                                  std::string_view result_text);
 
-  std::optional<std::uint64_t> submit_share(const VerifiedPoolShare &share);
+  std::optional<std::uint64_t> submit_share(const VerifiedPoolShare &share,
+                                            bool *stale_before_send = nullptr);
   void record_local_stale_drop(std::string_view job_id, std::uint64_t nonce,
                                std::string_view stage);
 
@@ -247,7 +275,11 @@ public:
   void set_pool_mining_available(bool available);
   void qualify_pool_ai(); // called only after native traced replay self-test
   std::optional<PoolAiMessage> take_pool_ai();
-  bool submit_pool_ai_result(std::string_view scope,std::string_view result);
+  bool pool_ai_replay_yield_requested() const;
+  void finish_pool_ai_replay(const PoolAiMessage &, bool yielded);
+  bool submit_pool_ai_result(std::string_view scope, std::string_view result,
+                             std::optional<std::uint64_t> request_job_daa = {},
+                             std::optional<std::uint64_t> connection_epoch = {});
   // Declines a mining.ai_request this worker will not answer with error 46 (busy), so the pool
   // re-dispatches it at once instead of waiting for a timeout. Openings are never declined.
   bool decline_pool_ai(const PoolAiMessage &message);
@@ -275,14 +307,21 @@ private:
 
   void io_loop();
   void close_socket_locked();
-  bool send_line_locked(const std::string &line);
+  bool send_line_locked(std::string line);
   enum class MetadataWrite { Skipped, Sent, Broken };
   MetadataWrite send_metadata_locked(const std::string &line);
-  bool read_line_once(std::string &out_line);
+  bool read_line_once(std::string &out_line,
+                      std::chrono::steady_clock::time_point &read_at);
   void record_error_locked(std::string message);
 
   StratumClientConfig config_;
   std::deque<PoolAiMessage> pool_ai_queue_;
+  PoolAiReplayYield pool_ai_replay_;
+  std::uint64_t pool_ai_connection_epoch_{};
+  std::chrono::milliseconds pool_ai_busy_wait_{5000};
+  [[nodiscard]] bool trace_ready_for_job_locked() const noexcept;
+  void expire_waiting_pool_ai_locked(std::chrono::steady_clock::time_point);
+  bool decline_pool_ai_locked(const PoolAiMessage &);
   std::map<std::uint64_t,std::chrono::steady_clock::time_point> pool_ai_pending_;
   std::unique_ptr<network::SubmissionLedger> submission_ledger_;
   std::vector<StratumEndpoint> endpoints_;
@@ -295,6 +334,7 @@ private:
   std::condition_variable cv_;
   std::atomic<bool> running_{false};
   std::atomic<bool> stop_requested_{false};
+  consensus::MainnetModelEraAdmission model_era_;
   std::atomic<std::uint64_t> job_generation_{0};
   bool loopback_test_mode_{false};
 
@@ -311,7 +351,7 @@ private:
   bool subscribed_{false}, authorized_{false}, hello_sent_{false};
   bool pool_mining_available_{true};
   bool metadata_session_enabled_{false},metadata_session_acked_{false};
-  std::string hello_json_, pool_telemetry_state_{"DISABLED"};
+  std::string pool_telemetry_state_{"DISABLED"};
   std::uint64_t pool_metadata_sent_{}, pool_metadata_acked_{};
   std::map<std::uint64_t,std::chrono::steady_clock::time_point> metadata_pending_;
   std::chrono::steady_clock::time_point metadata_started_{std::chrono::steady_clock::now()};
@@ -343,6 +383,7 @@ private:
   std::uint64_t accepted_shares_{0};
   std::uint64_t rejected_shares_{0};
   std::uint64_t stale_shares_{0};
+  std::uint64_t stale_share_replies_{0};
   std::uint64_t duplicate_shares_{0};
   std::uint64_t low_diff_shares_{0};
   std::uint64_t blocks_submitted_{0};

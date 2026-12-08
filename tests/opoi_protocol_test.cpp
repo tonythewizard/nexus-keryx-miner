@@ -1,3 +1,4 @@
+#include "keryx/nexus/inference_prompt.hpp"
 #include "keryx/nexus/opoi.hpp"
 
 #include <iostream>
@@ -61,6 +62,16 @@ int main(int argc, char **argv) {
         "<|im_start|>assistant\n<think>\n\n</think>\n\n";
     if (prompt != expected_prompt)
       throw std::runtime_error("Qwen3.5 OPoI prompt differs from stock v0.5.7 template");
+    const auto deepseek = keryx::nexus::inference_prompt::deepseek41_chat(
+        std::string_view("ping\0test", 9));
+    constexpr char deepseek_tail[] = "<\xef\xbd\x9c" "User" "\xef\xbd\x9c>"
+        "ping\0test<\xef\xbd\x9c" "Assistant" "\xef\xbd\x9c></think>";
+    if (!deepseek.starts_with("<\xef\xbd\x9c" "begin" "\xe2\x96\x81" "of"
+                             "\xe2\x96\x81" "sentence" "\xef\xbd\x9c>"
+                             "<\xef\xbd\x9c" "System" "\xef\xbd\x9c>") ||
+        !deepseek.ends_with(std::string_view(deepseek_tail, sizeof(deepseek_tail) - 1)) ||
+        deepseek.find("that ask for no such content are answered normally.") == std::string::npos)
+      throw std::runtime_error("DeepSeek V4.1 system and user turn differ from the stock format");
     if (keryx::nexus::opoi::qwen35_context_candidates() != std::vector<int>{32768, 16384, 8192})
       throw std::runtime_error("Qwen3.5 context ladder differs from official tier cap/floor");
     if (keryx::nexus::opoi::qwen35_context_candidates(4096) != std::vector<int>{4096})

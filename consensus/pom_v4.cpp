@@ -219,7 +219,11 @@ std::uint64_t mix64(std::uint64_t x) noexcept {
   x ^= x >> 31;
   return x;
 }
-SeedEra select_seed_era(std::uint64_t daa) {
+SeedEra select_seed_era(std::uint64_t daa, PomNetwork network) {
+  if (network == PomNetwork::testnet && daa >= 1)
+    return SeedEra::h14;
+  if (network != PomNetwork::mainnet)
+    throw std::invalid_argument("PoM v4 seed era is unavailable on this network at this DAA");
   if (daa >= h14_activation_daa)
     return SeedEra::h14;
   if (daa >= h10_activation_daa)
@@ -228,12 +232,34 @@ SeedEra select_seed_era(std::uint64_t daa) {
     return SeedEra::v4;
   throw std::invalid_argument("DAA precedes PoM v4 activation");
 }
-TierAnchor official_tier_anchor(std::uint64_t daa, std::uint8_t tier) {
-  if (daa < h6_activation_daa)
-    throw std::invalid_argument(
-        "this build contains only official H6/H14 tier anchors");
+TierAnchor official_tier_anchor(std::uint64_t daa, std::uint8_t tier, PomNetwork network) {
+  const bool mainnet = network == PomNetwork::mainnet;
+  const bool testnet = network == PomNetwork::testnet;
+  if ((!mainnet && !testnet) || daa < (testnet ? 1 : h6_activation_daa))
+    throw std::invalid_argument("official PoM tier anchors require H6 or later");
+  // Keryx node v1.6.9-PoM, POM_TIERS_H18.
+  static constexpr std::array<TierAnchor, 8> h18{{
+    {{0xb3, 0x14, 0x69, 0x21, 0xa4, 0x1a, 0xf0, 0xb9, 0x23, 0xe6, 0xc8, 0xa8, 0xd9, 0xec, 0x4d, 0xeb,
+      0x8b, 0xea, 0x8c, 0x62, 0xc7, 0x51, 0xd8, 0xfb, 0x69, 0xba, 0x2f, 0x43, 0xc7, 0xc1, 0x57, 0x2f}, 139'775'936},
+    {{0xa8, 0x06, 0xde, 0xa3, 0xde, 0x48, 0x9d, 0x0b, 0x1c, 0xf0, 0xd4, 0x1c, 0x90, 0x8c, 0x38, 0x05,
+      0xd4, 0x90, 0x47, 0xd3, 0x7c, 0xbb, 0x3a, 0x4f, 0x02, 0x56, 0xec, 0x91, 0xe4, 0xb5, 0x99, 0x76}, 297'391'680},
+    {{0x9e, 0x5e, 0xc4, 0x74, 0xca, 0x29, 0xfb, 0x48, 0x5a, 0x2f, 0x8b, 0x85, 0x52, 0xc3, 0xb1, 0x86,
+      0x2d, 0x98, 0x91, 0x78, 0xcd, 0x58, 0x43, 0x87, 0x23, 0x6d, 0xb3, 0x05, 0x5d, 0x42, 0x9c, 0xc5}, 434'434'464},
+    {{0xa1, 0x1b, 0x69, 0x91, 0x4f, 0x15, 0x1b, 0x64, 0x62, 0xba, 0x8a, 0xef, 0xfe, 0xef, 0x82, 0x3e,
+      0x2c, 0x68, 0x56, 0x05, 0xf5, 0xc6, 0x99, 0xe0, 0x26, 0x87, 0x10, 0xdd, 0x51, 0xc2, 0x14, 0xa1}, 595'675'680},
+    {{0x78, 0x0e, 0x92, 0xa6, 0x90, 0x65, 0x5e, 0x44, 0x98, 0x0a, 0xba, 0xb5, 0x81, 0xba, 0xbb, 0x96,
+      0x59, 0xa4, 0xa2, 0xda, 0xee, 0x8c, 0x7f, 0x3f, 0x26, 0xd5, 0x7b, 0xab, 0xe8, 0xbe, 0xb8, 0x43}, 930'522'048},
+    {{0xa9, 0xb6, 0x1b, 0x4e, 0xcc, 0x71, 0xce, 0x29, 0xdb, 0x44, 0xad, 0xe0, 0xfc, 0xdc, 0x68, 0x5b,
+      0x55, 0x3e, 0xb8, 0x57, 0x34, 0x7c, 0x13, 0x1d, 0x21, 0x46, 0xb6, 0xe0, 0x16, 0x55, 0x2d, 0x12}, 2'211'741'276},
+    {{0x01, 0xe1, 0x5d, 0xd4, 0xd9, 0x3d, 0xbc, 0x76, 0x87, 0xcc, 0xa2, 0xc1, 0xa5, 0xb8, 0x2e, 0xbf,
+      0xff, 0xd4, 0x5e, 0xda, 0x80, 0xfe, 0xea, 0x61, 0x5f, 0x0d, 0x2c, 0x4b, 0xfa, 0xb7, 0x77, 0xe2}, 3'027'050'698},
+    {{0xd0, 0xb4, 0xd5, 0xd4, 0xe5, 0x8a, 0xf5, 0x82, 0x9f, 0xfd, 0xda, 0x05, 0x16, 0xac, 0xe4, 0x2a,
+      0xb2, 0x4b, 0x87, 0x27, 0x20, 0x12, 0x56, 0x2f, 0xa7, 0xae, 0x2e, 0x60, 0xc4, 0x97, 0xba, 0x2e}, 4'325'058'544},
+  }};
+  if (h18_active(daa, network))
+    return h18.at(tier);
   if (tier >= 5)
-    throw std::out_of_range("official PoM tier index outside 0..4");
+    throw std::out_of_range("pre-H18 PoM tier index outside 0..4");
   static const auto h6 = [] {
     std::array<TierAnchor, 5> a{};
     a[0].root = {0x2c, 0x49, 0x71, 0x64, 0xea, 0xf2, 0x00, 0x78,
@@ -272,7 +298,7 @@ TierAnchor official_tier_anchor(std::uint64_t daa, std::uint8_t tier) {
     a[3].chunks = 524991232;
     return a;
   }();
-  return (daa >= h14_activation_daa ? h14 : h6)[tier];
+  return (testnet || daa >= h14_activation_daa ? h14 : h6)[tier];
 }
 CandidateBinding bind_candidate(const TemplateJob &job, std::uint64_t nonce,
                                 std::uint64_t timestamp, const Hash &pph) {
@@ -304,10 +330,12 @@ CandidateBindingStatus candidate_binding_status(const CandidateBinding &c,
       : CandidateBindingStatus::IntegrityMismatch;
 }
 
-std::array<std::uint64_t,25> seed_sponge_state(const Hash &original_pph, std::uint64_t timestamp, std::uint64_t daa) {
-  if (daa < h10_activation_daa) throw std::invalid_argument("resident solver requires the H10/H14 seed era");
+std::array<std::uint64_t,25> seed_sponge_state(const Hash &original_pph, std::uint64_t timestamp, std::uint64_t daa,
+                                               PomNetwork network) {
+  const auto era = select_seed_era(daa, network);
+  if (era == SeedEra::v4) throw std::invalid_argument("resident solver requires the H10/H14 seed era");
   auto pph = original_pph;
-  if (daa >= h14_activation_daa)
+  if (era == SeedEra::h14)
     for (std::size_t i=0;i<pph.size();++i) pph[i] ^= h14_tag[i];
   constexpr std::array<std::uint64_t, 25> initial = {
       1242148031264380989ULL,  3008272977830772284ULL,  2188519011337848018ULL,
@@ -335,8 +363,8 @@ std::uint64_t seed_h14(const Hash &p, std::uint64_t t, std::uint64_t n) {
   return h10_impl(tagged, t, n);
 }
 std::uint64_t block_seed(const Hash &p, std::uint64_t t, std::uint64_t n,
-                         std::uint64_t daa) {
-  switch (select_seed_era(daa)) {
+                         std::uint64_t daa, PomNetwork network) {
+  switch (select_seed_era(daa, network)) {
   case SeedEra::h14:
     return seed_h14(p, t, n);
   case SeedEra::h10:

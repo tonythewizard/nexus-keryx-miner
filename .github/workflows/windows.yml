@@ -41,10 +41,10 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .local/vcpkg-cache
-          key: windows-vs2026-msvc1451-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-${{ github.sha }}
+          key: windows-vs2026-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-${{ github.sha }}
           restore-keys: |
-            windows-vs2026-msvc1451-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-
-            windows-vs2026-msvc1451-vcpkg-
+            windows-vs2026-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-
+            windows-vs2026-vcpkg-
       - name: Pinned Windows dependencies
         shell: pwsh
         run: |
@@ -61,7 +61,7 @@ jobs:
       - name: Configure MSVC x64
         shell: pwsh
         run: |
-          cmake -S . -B build/windows -G "Visual Studio 18 2026" -A x64 -T "version=14.51" `
+          cmake -S . -B build/windows -G "Visual Studio 18 2026" -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$pwd/.local/vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_MANIFEST_DIR="$pwd/tools/windows" -DVCPKG_OVERLAY_TRIPLETS="$pwd/tools/cmake/triplets" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DVCPKG_HOST_TRIPLET=x64-windows-static-md `
@@ -81,7 +81,7 @@ jobs:
       - name: Configure native NVIDIA worker
         shell: pwsh
         run: |
-          cmake -S . -B build/windows-worker -G "Visual Studio 18 2026" -A x64 -T "version=14.51" `
+          cmake -S . -B build/windows-worker -G "Visual Studio 18 2026" -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$pwd/.local/vcpkg/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_MANIFEST_DIR="$pwd/tools/windows" -DVCPKG_OVERLAY_TRIPLETS="$pwd/tools/cmake/triplets" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DVCPKG_HOST_TRIPLET=x64-windows-static-md -DVCPKG_MANIFEST_FEATURES=worker `
@@ -137,12 +137,12 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: build/runtime-install
-          key: ${{ runner.os }}-inference-abi9-vs2026-msvc1451-cuda13.2.0-${{ hashFiles('tools/runtime/**', 'tools/cmake/cuda-architectures.cmake', 'vendor/keryx-trace-abi6/tools/keryx-llama/**') }}-v1
+          key: ${{ runner.os }}-inference-abi9-vs2026-cuda13.2.0-${{ hashFiles('tools/runtime/**', 'tools/cmake/cuda-architectures.cmake', 'vendor/keryx-trace-abi6/tools/keryx-llama/**') }}-v1
       - name: Build matching inference runtime
         if: steps.runtimecache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          cmake -S tools/runtime -B build/runtime -G "Visual Studio 18 2026" -A x64 -T "version=14.51" -DNEXUS_RUNTIME_ABI=9
+          cmake -S tools/runtime -B build/runtime -G "Visual Studio 18 2026" -A x64 -DNEXUS_RUNTIME_ABI=9
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build/runtime --config Release --target nexus_inference_runtime --parallel 2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -192,7 +192,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .local/vcpkg-cache
-          key: windows-vs2026-msvc1451-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-${{ github.sha }}
+          key: windows-vs2026-vcpkg-${{ hashFiles('tools/windows/vcpkg.json', 'tools/cmake/**') }}-v2-${{ github.sha }}
 
   desktop:
     name: Windows desktop monitoring preview

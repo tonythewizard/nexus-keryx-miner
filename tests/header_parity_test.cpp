@@ -5,6 +5,9 @@
 #include <iterator>
 #include <stdexcept>
 using namespace keryx::nexus::consensus;
+static void require(bool condition, const char *message) {
+  if (!condition) throw std::runtime_error(message);
+}
 static std::uint32_t u32(const std::vector<std::uint8_t> &b, std::size_t &p) {
   if (p + 4 > b.size())
     throw std::runtime_error("truncated header oracle");
@@ -169,10 +172,11 @@ int main(int argc, char **argv) {
         throw std::runtime_error("compact target mismatch for bits=" +
                                  std::to_string(bits));
     }
-    for (const std::uint64_t activation : {76'316'623ULL, 121'985'000ULL}) {
-      if (p >= o.size() || o[p++] != 5)
+    for (const auto activation : {h6_activation_daa, h14_activation_daa, h18_activation_daa}) {
+      const auto count = activation == h18_activation_daa ? 8 : 5;
+      if (p >= o.size() || o[p++] != count)
         throw std::runtime_error("official tier count mismatch");
-      for (std::uint8_t tier = 0; tier < 5; tier++) {
+      for (std::uint8_t tier = 0; tier < count; tier++) {
         if (p + 40 > o.size())
           throw std::runtime_error("official tier anchor vector truncated");
         Hash expected_root{};
@@ -182,12 +186,32 @@ int main(int argc, char **argv) {
             u64(std::span<const std::uint8_t, 8>(o.data() + p, 8));
         p += 8;
         const auto actual = official_tier_anchor(activation, tier);
+        if (activation == h18_activation_daa) {
+          for (const auto network : {PomNetwork::mainnet, PomNetwork::testnet}) {
+            const auto gate = network == PomNetwork::mainnet ? h18_activation_daa : 3'000;
+            require(!h18_active(gate - 1, network), "early H18 lineup");
+            for (const auto daa : {gate, gate + 1}) {
+              const auto anchor = official_tier_anchor(daa, tier, network);
+              require(anchor.root == expected_root && anchor.chunks == expected_chunks,
+                      "H18 anchor at network boundary");
+            }
+          }
+        }
         if (actual.root != expected_root || actual.chunks != expected_chunks)
           throw std::runtime_error(
               "official tier anchor mismatch at activation=" +
               std::to_string(activation) + " tier=" + std::to_string(tier));
       }
     }
+    for (const auto network : {PomNetwork::devnet, PomNetwork::simnet})
+      require(!h18_active(UINT64_MAX, network), "disabled H18 gate");
+    require(official_tier_anchor(1, 0, PomNetwork::testnet).root ==
+                official_tier_anchor(h14_activation_daa, 0).root,
+            "testnet H14 lineup at H15");
+    require(select_seed_era(1, PomNetwork::testnet) == SeedEra::h14 &&
+            select_seed_era(3'000, PomNetwork::testnet) == SeedEra::h14 &&
+            select_seed_era(h18_activation_daa, PomNetwork::mainnet) == SeedEra::h14,
+            "H18 must retain the H14 seed era");
     if (p != o.size())
       throw std::runtime_error("trailing bytes in header vector");
     const auto h6_anchor = official_tier_anchor(121'984'999, 3);

@@ -40,6 +40,13 @@ std::optional<GpuWorkCoordinator::Ticket> GpuWorkCoordinator::reserve(
   if(!queue_.admission_allowed(job.generation))return std::nullopt;
   try { require_mining_eligible(job.fields); }
   catch(const std::invalid_argument &) { return std::nullopt; }
+  // An invalidated lease can still own GPU commands until finish(). Keep
+  // new-era work off both lanes until those commands have drained.
+  const bool h18 = consensus::h18_active(job.fields.daa_score);
+  for (const auto &active : active_) {
+    if (active && consensus::h18_active(active->job().fields.daa_score) != h18)
+      return std::nullopt;
+  }
   constexpr auto maximum=std::numeric_limits<std::uint64_t>::max();
   if(count-1>maximum-next_nonce_)return std::nullopt;
   if(next_id_==maximum)throw std::overflow_error("GPU ticket sequence exhausted");

@@ -8,8 +8,13 @@ use keryx_consensus_core::{
 };
 use std::{fs, path::Path};
 
-pub const POM_V5_PAD_TILES_H16: [u64; 5] = [434_176, 3_008_512, 4_599_808, 6_266_880, 2_245_632];
-pub const H16_ACTIVATION_DAA: u64 = 147_000_000;
+fn lineup(daa: u64) -> params::Lineup {
+    if daa >= params::H18_ACTIVATION_DAA {
+        params::Lineup::H18
+    } else {
+        params::Lineup::H14
+    }
+}
 
 pub fn verify(path: &Path, real: bool) {
     assert!(
@@ -20,7 +25,6 @@ pub fn verify(path: &Path, real: bool) {
     let mut p = 0;
     assert_eq!(take(&raw, &mut p, 4), b"NXV5");
     let tier = take(&raw, &mut p, 1)[0];
-    assert!(tier < 5);
     let model: [u8; 32] = take(&raw, &mut p, 32).try_into().unwrap();
     let root: [u8; 32] = take(&raw, &mut p, 32).try_into().unwrap();
     let chunks = get_u64(&raw, &mut p);
@@ -44,21 +48,18 @@ pub fn verify(path: &Path, real: bool) {
         pom_block_seed_h14(&pph, timestamp, nonce),
         "v5 header seed/nonce binding"
     );
+    let lineup = lineup(daa);
+    let anchor = lineup
+        .tiers()
+        .get(usize::from(tier))
+        .expect("invalid v5 tier");
     if real {
-        let anchor = params::POM_TIERS_H14[tier as usize];
         assert_eq!(model, anchor.model_id, "v5 official model ID");
         assert_eq!(root, anchor.root, "v5 official model root");
         assert_eq!(chunks, anchor.chunks, "v5 official model chunk count");
-        let expected_pad = if daa >= H16_ACTIVATION_DAA {
-            POM_V5_PAD_TILES_H16[tier as usize]
-        } else {
-            params::POM_V5_PAD_TILES_H14[tier as usize]
-        };
-        assert_eq!(
-            pads,
-            expected_pad,
-            "v5 official pad geometry"
-        );
+        let expected_pad =
+            params::pom_v5_pad_tiles(tier, daa >= params::H16_ACTIVATION_DAA, lineup);
+        assert_eq!(pads, expected_pad, "v5 official pad geometry");
     }
     let pad_seed = pom_v5::v5_pad_seed(tier, &model, &root);
     assert_eq!(get_u32(&raw, &mut p), 257);
@@ -164,8 +165,11 @@ pub fn verify_native(
     offsets: &[u8],
     daa: u64,
 ) -> u64 {
-    assert!(tier < 5, "invalid v5 tier");
-    let anchor = params::POM_TIERS_H14[tier as usize];
+    let lineup = lineup(daa);
+    let anchor = lineup
+        .tiers()
+        .get(usize::from(tier))
+        .expect("invalid v5 tier");
     assert_eq!(*root, anchor.root, "v5 official model root");
     assert_eq!(chunks, anchor.chunks, "v5 official chunk count");
     assert!(proof.task.is_none(), "unexpected v5 task");
@@ -174,11 +178,7 @@ pub fn verify_native(
     assert_eq!(witness.tier, tier);
     assert_eq!(witness.tiles.len(), 256);
     assert_eq!(witness.merkle.len(), 256);
-    let pads = if daa >= H16_ACTIVATION_DAA {
-        POM_V5_PAD_TILES_H16[tier as usize]
-    } else {
-        params::POM_V5_PAD_TILES_H14[tier as usize]
-    };
+    let pads = params::pom_v5_pad_tiles(tier, daa >= params::H16_ACTIVATION_DAA, lineup);
     let pad_seed = pom_v5::v5_pad_seed(tier, &anchor.model_id, root);
     verify_walk(seed, chunks, pads, &pad_seed, witness, states, offsets);
     let derived = pom_v5::verify_pom_proof_v5(seed, witness, root, chunks, &pad_seed, pads)
@@ -289,17 +289,57 @@ mod tests {
         assert_eq!(attn_phase_window_daa(3, 100, 2_000, 9_000), 3_500);
     }
     #[test]
+    #[ignore = "requires prepared H18 Tier 0 manifests"]
+    fn tier_zero_manifests_match_the_pinned_node() {
+        use keryx_verifiable_inference::{manifest, merkle::rt_range_proof};
+        let path = std::env::var_os("NEXUS_KEV_MANIFEST").expect("Kev manifest");
+        let directory = Path::new(&path).parent().unwrap();
+        let tier = params::TRACE_TIERS_H18[0].as_ref().unwrap();
+        for (name, expected) in [
+            ("h18-tier0.bin", tier.prefix_manifest),
+            ("chain-h18-tier0.bin", tier.chain.manifest),
+            ("attn-h18-tier0.bin", tier.attn.manifest),
+        ] {
+            let data = fs::read(directory.join(name)).unwrap();
+            let (entries, products) = manifest::read_file(&data).unwrap();
+            let leaves: Vec<_> = entries.iter()
+                .map(|(_, encoded)| manifest::Entry::leaf(encoded))
+                .collect();
+            assert_eq!(entries.len() as u64, expected.n_entries, "{name}");
+            assert_eq!(u64::from(products), expected.n_products, "{name}");
+            assert_eq!(rt_range_proof(&leaves, 0, 1).0, expected.m_t, "{name}");
+        }
+    }
+
+    #[test]
+    fn released_h18_reward_schedule_and_recurrent_policy() {
+        assert_eq!(keryx_consensus_core::constants::BLOCK_VERSION, 1);
+        assert_eq!(params::tier_reward_bps(true, true, true),
+                   &[4_500, 6_000, 7_500, 8_500, 9_500, 25_000, 28_000, 54_000]);
+        for tier in 0..8 {
+            let rules = params::trace_rules(tier, true, true, true, true, params::Lineup::H18)
+                .unwrap();
+            assert!(rules.chain.unwrap().recur_out_f16);
+        }
+    }
+
+    #[test]
     fn pinned_official_geometry_and_vectors() {
         assert_eq!(
             params::POM_V5_PAD_TILES_H14,
             [638976, 3213312, 4804608, 6471680, 2450432]
         );
         assert_eq!(
-            POM_V5_PAD_TILES_H16,
+            params::POM_V5_PAD_TILES_H16,
             [434176, 3008512, 4599808, 6266880, 2245632]
         );
         assert_eq!(params::H15_ACTIVATION_DAA, 140115000);
-        assert_eq!(H16_ACTIVATION_DAA, 147000000);
+        assert_eq!(params::H16_ACTIVATION_DAA, 147000000);
+        let gate = params::H18_ACTIVATION_DAA;
+        assert_eq!(lineup(gate - 1).tiers().len(), 5);
+        assert_eq!(lineup(gate).tiers().len(), 8);
+        assert_eq!(lineup(gate).tiers()[0].model_id, params::KEV_4B_MODEL_ID);
+        assert_eq!(params::pom_v5_pad_tiles(0, true, lineup(gate)), 2_345_984);
         let seed = pom_v5::v5_pad_seed(1, &[7; 32], &[9; 32]);
         let entry = pom_v5::v5_pad_entry(&seed, 5);
         assert_eq!(

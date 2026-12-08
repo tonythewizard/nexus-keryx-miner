@@ -19,7 +19,35 @@ the independent Rust verifier before submitting it. A GPU fault therefore costs
 shares, never validity. A winner the host walk rejects is logged as
 `AMD_POOL_HOST_REWALK_REJECTED` (pool) or `AMD_HOST_REWALK_REJECTED` (solo).
 
+## H18 readiness
+
+The reference releases are Keryx node v1.6.9-PoM (`feeeaad8`), Keryx miner
+v0.6.4-PoM (`d1cf8b5`) and SUPR v0.18.4 (`497d552`). The Vulkan worker
+checks the DAA-selected anchor on solo and Stratum jobs and refuses H18 jobs
+with the resident pre-H18 model. Stratum withdraws its legacy trace
+capability at the H18 boundary. Startup recognizes and authenticates a supplied
+Kev-4B model and blocks before creating the ABI 9 runtime.
+Kev-4B residency, decision inference and live audit replay require a
+qualified Vulkan runtime. See the [full release pins](upstream-protocol-sync.md).
+
 ## How the walk reaches the weights
+
+The NVIDIA and AMD workers share the pool AI codec and the bounded wait for an
+inference slot. `KERYX_AI_BUSY_WAIT_MS` configures the wait from 1 to 30,000 ms
+(default 5,000 ms). Only an H16 runtime with pad release, length-aware ABI 9
+tracing and a successful two-seed replay qualifies for pool AI on AMD.
+
+The AMD worker requires the shared model path below. Runtime tools can still
+exercise the dedicated-copy path. With a device such as Polaris that exposes
+Vulkan integer-dot instructions without accelerating packed signed 4×8-bit dot
+products, this runtime needs a scalar shared walk before it can qualify.
+SUPR's descriptor-backed Navi10/12/14 path is specific to those RDNA1 devices.
+
+The worker honours an explicit `VK_DRIVER_FILES` or `VK_ICD_FILENAMES`. Select
+the Vulkan ICD that exposes the intended PCI device. An OpenCL ICD can be
+required by the SUPR AMD frontend for enumeration and pre-H16 operation.
+The Nexus Vulkan worker uses the Vulkan loader and ICD for both stages.
+
 
 | Device | Walk | Extra VRAM |
 | --- | --- | --- |

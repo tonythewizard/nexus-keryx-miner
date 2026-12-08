@@ -1,9 +1,20 @@
 #include "keryx/nexus/opoi.hpp"
+#include "keryx/nexus/developer_config.hpp"
+#include "keryx/nexus/rust_proof_verifier.hpp"
+
+#include "keryx/nexus/ai_response_service.hpp"
+#include "keryx/nexus/gguf_reader.hpp"
+
+extern "C" int nexus_ai_audit_draw_seed(const std::uint8_t *, const std::uint8_t *, std::uint8_t *);
+extern "C" int nexus_ai_commit_kev_trace(
+    std::uint32_t, const std::uint8_t *, std::size_t, const std::uint8_t *, std::size_t,
+    const std::uint8_t *, std::size_t, std::uint8_t *);
 
 #include <cuda_runtime_api.h>
 #include <openssl/evp.h>
 #include <dlfcn.h>
 #include <array>
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -52,6 +63,131 @@ void write_answer(const std::string&path,const std::string&answer){std::ofstream
 
 int main(int argc,char**argv){
   try{
+    const bool residual_mode = argc == 8 && std::string_view(argv[1]) == "kev-residual";
+    const bool recurrent_mode = argc == 8 && std::string_view(argv[1]) == "kev-recurrent";
+    const bool attention_mode = argc == 8 && std::string_view(argv[1]) == "kev-attention";
+    const bool trace_mode = argc == 8 && std::string_view(argv[1]) == "kev-trace";
+    const bool signed_audits_mode = argc == 8 && std::string_view(argv[1]) == "kev-signed-audits";
+    if (signed_audits_mode || residual_mode || recurrent_mode || attention_mode || trace_mode || ((argc == 7 || argc == 8) && std::string_view(argv[1]) == "kev")) {
+      using namespace keryx::nexus;
+      const auto read_fixture = [](const char *name) {
+        std::ifstream in(name,std::ios::binary);
+        if (!in) throw std::runtime_error("cannot read Kev fixture");
+        std::vector<std::uint8_t> bytes(1U << 20);
+        in.read(reinterpret_cast<char *>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+        if (!in.eof()) throw std::runtime_error("invalid Kev fixture size");
+        bytes.resize(static_cast<std::size_t>(in.gcount()));
+        return bytes;
+      };
+      const char *visible = std::getenv("CUDA_VISIBLE_DEVICES");
+      if (!visible || primary_gpu_uuid()!=visible)
+        throw std::runtime_error("Kev fixture requires the authorized NVIDIA device");
+      int devices = 0;
+      cudaDeviceProp property{};
+      if (cudaGetDeviceCount(&devices) != cudaSuccess || devices != 1 ||
+          cudaGetDeviceProperties(&property, 0) != cudaSuccess ||
+          property.major != 8 || property.minor != 6)
+        throw std::runtime_error("Kev fixture requires one SM 8.6 GPU");
+      RustProofVerifier oracle(argv[6]);
+      const std::vector<std::uint8_t> request{
+          'K','X','D','Q',1,0,1,0,0,0,'s',1,0,0,0,'q',1,1,0,'a',1,0,'d'};
+      const auto plan = oracle.render_decision({},request);
+      opoi::StockLlamaRuntime runtime(argv[3], argv[2], opoi::StockLlamaModel::kev4b);
+      const auto manifest = read_fixture(argv[4]);
+      const auto layout = oracle.kev_manifest_plan(manifest);
+      if (std::string_view(argv[5]) != "-" && layout != read_fixture(argv[5]))
+        throw std::runtime_error("Kev fixture layout differs from the official verifier");
+      runtime.configure_kev(manifest, layout, 2048);
+      const auto capture = runtime.trace_kev_plan(plan);
+      if (capture.answer.size()!=13 || !capture.prompt.sequence_roots ||
+          capture.prompt.sequence_roots->size()!=2304)
+        throw std::runtime_error("Kev fixture returned unexpected output geometry");
+      if (signed_audits_mode || residual_mode || recurrent_mode || attention_mode || trace_mode) {
+        const auto &trace = capture.prompt;
+        std::array<std::uint8_t, 73> commitment{};
+        if (nexus_ai_commit_kev_trace(trace.prompt_positions,
+            reinterpret_cast<const std::uint8_t *>(trace.leaves.data()), trace.leaves.size() * 32,
+            reinterpret_cast<const std::uint8_t *>(trace.sequence_roots->data()),
+            trace.sequence_roots->size() * 32, capture.answer.data(), capture.answer.size(),
+            commitment.data()) != 0)
+          throw std::runtime_error("Cannot commit the GPU residual fixture");
+        ai::H18DecisionAuditContext context;
+        context.accepted_daa = consensus::h18_activation_daa;
+        context.response_id.fill(72);
+        context.commitment.trace.prompt_positions = trace.prompt_positions;
+        context.commitment.trace.total_positions = trace.prompt_positions;
+        std::copy_n(commitment.begin(), 32, context.commitment.trace.root.begin());
+        const model::ReadOnlyGguf gguf(argv[2]);
+        const model::SparseMerkleIndex merkle(gguf, argv[7]);
+        if (signed_audits_mode) {
+          consensus::Hash secret{};
+          secret.fill(11);
+          context.escrow = ai::stock_escrow_pubkey_from_secret(secret);
+          context.seed_block.fill(73);
+          if (nexus_ai_audit_draw_seed(context.seed_block.data(), context.response_id.data(),
+                                       context.draw_seed.data()) != 0)
+            throw std::runtime_error("Cannot derive the synthetic H18 draw");
+          for (const auto piece : {ai::H18AuditPiece::Trace, ai::H18AuditPiece::Attention,
+                                   ai::H18AuditPiece::Recurrent, ai::H18AuditPiece::Residual}) {
+            const auto audits = ai::prepare_h18_kev_replay_audit(
+                oracle, runtime, gguf, merkle, manifest, capture, context, {}, secret, piece, {});
+            if (audits.empty()) throw std::runtime_error("No signed audit returned");
+            for (const auto &audit : audits) {
+              if (audit.transaction_id().size() != 64 || audit.transaction().payload().substr(0, 2) != "04")
+                throw std::runtime_error("Invalid signed audit transaction");
+            }
+          }
+          std::cout << "H18_KEV_GPU_SIGNED_AUDITS=PASS pieces=4 submission=false\n";
+          return 0;
+        }
+        for (const auto seed : {73, 74, 75}) {
+          context.draw_seed.fill(static_cast<std::uint8_t>(seed));
+          if (trace_mode) {
+            const auto openings = ai::build_h18_kev_trace(oracle, runtime, gguf, merkle, manifest, capture, context, {});
+            for (const auto &opening : openings) {
+              if (opening.size() < 33 ||
+                  !std::equal(context.response_id.begin(), context.response_id.end(), opening.begin() + 1))
+                throw std::runtime_error("Kev stage-2 fixture returned an unexpected opening");
+            }
+            continue;
+          }
+          const auto opening = residual_mode
+              ? ai::build_h18_kev_residual(oracle, runtime, gguf, merkle, manifest, capture, context)
+              : recurrent_mode
+                  ? ai::build_h18_kev_recurrent(oracle, runtime, gguf, merkle, manifest, capture, context)
+                  : ai::build_h18_kev_attention(oracle, runtime, gguf, merkle, manifest, capture, context, {});
+          if (opening.size() < 33 || opening.front() != (residual_mode ? 8 : recurrent_mode ? 6 : 5) ||
+              !std::equal(context.response_id.begin(), context.response_id.end(), opening.begin() + 1))
+            throw std::runtime_error("Kev audit fixture returned an unexpected opening");
+        }
+        std::cout << "H18_KEV_GPU_" << (residual_mode ? "RESIDUAL" : recurrent_mode ? "RECURRENT" : trace_mode ? "TRACE" : "ATTENTION")
+                  << "=PASS draws=3 official_verifier=true submission=false\n";
+        return 0;
+      }
+      if (argc == 8) {
+        std::ofstream out(argv[7], std::ios::binary | std::ios::trunc);
+        const auto word = [&](std::uint32_t value) {
+          for (unsigned i = 0; i < 4; ++i) out.put(static_cast<char>(value >> (8 * i)));
+        };
+        out.write("NXKG", 4);
+        word(capture.prompt.prompt_positions);
+        word(static_cast<std::uint32_t>(capture.answer.size()));
+        out.write(reinterpret_cast<const char *>(capture.answer.data()), capture.answer.size());
+        for (const auto count : capture.prompt.ubatch) word(count);
+        for (const auto &leaf : capture.prompt.leaves)
+          out.write(reinterpret_cast<const char *>(leaf.data()), leaf.size());
+        for (const auto &leaf : *capture.prompt.sequence_roots)
+          out.write(reinterpret_cast<const char *>(leaf.data()), leaf.size());
+        for (const auto &row : capture.head_rows)
+          for (const auto value : row) word(std::bit_cast<std::uint32_t>(value));
+        if (!out) throw std::runtime_error("cannot persist synthetic Kev replay fixture");
+      }
+      std::cout << "KEV_ABI16_GPU_FIXTURE=PASS positions=" << capture.prompt.prompt_positions
+                << " sequence_roots=" << capture.prompt.sequence_roots->size()
+                << " answer_bytes=" << capture.answer.size() << " submission=false\n";
+      return 0;
+    }
+
     if(argc!=6)throw std::runtime_error("usage: opoi-reference-runner official|nexus MODEL LIBRARY NONCE_HEX OUTPUT");
     const std::string mode=argv[1],model=argv[2],library=argv[3],nonce=argv[4],output=argv[5];
     verify_device();if(sha256(model)!=model_sha)throw std::runtime_error("GGUF SHA-256 mismatch");

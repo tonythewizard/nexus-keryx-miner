@@ -17,6 +17,23 @@ SPEC.loader.exec_module(dashboard)
 
 
 class DashboardTests(unittest.TestCase):
+    def test_native_ai_activity_labels(self):
+        self.assertEqual(dashboard.native_ai_activity({'ai_activity': 'inference'}), 'Inference')
+        self.assertEqual(dashboard.native_ai_activity({'ai_activity': 'audit_replay'}), 'Audit replay')
+        self.assertIsNone(dashboard.native_ai_activity({'ai_activity': 'idle'}))
+        self.assertIsNone(dashboard.native_ai_activity({}))
+
+    def test_pool_trace_status_tracks_job_era(self):
+        from nexus_mining_mode import H18_ACTIVATION_DAA, pool_trace_status
+
+        self.assertEqual(pool_trace_status({}), "Waiting for job DAA")
+        self.assertEqual(pool_trace_status({
+            "active_daa_score": H18_ACTIVATION_DAA - 1, "pool_trace_ready": True,
+        }), "Verified")
+        self.assertEqual(pool_trace_status({
+            "active_daa_score": H18_ACTIVATION_DAA, "pool_trace_ready": False,
+        }), "H18 trace unavailable")
+
     def test_submit_contains_only_block_and_ai_outcomes(self):
         included = [
             ('LIVE_SUBMIT_RESULT', {'state': 'RPC_ACKNOWLEDGED'}),
@@ -70,6 +87,7 @@ class DashboardTests(unittest.TestCase):
 
     def test_error_and_submit_recover_from_entire_session_then_append_live(self):
         path = pathlib.Path(sys.argv[1]) / f'history-{os.getpid()}.jsonl'
+        path.parent.mkdir(parents=True, exist_ok=True)
         noise = json.dumps({'worker': {'event': 'NOISY_FIXTURE', 'detail': 'x' * 512}}) + '\n'
         with path.open('w') as stream:
             stream.write('{"worker":{"event":"LIVE_SUBMIT_RESULT","state":"RPC_ACKNOWLEDGED"}}\n')
@@ -442,12 +460,12 @@ class DashboardTests(unittest.TestCase):
         snapshot = self.native_snapshot()
         snapshot["counters"]["targets_satisfied"] = 31
         snapshot["stratum"] = {"mode": "pool", "accepted_shares": 30,
-                               "rejected_shares": 2, "stale_shares": 1, "pending_shares": 3}
+                               "rejected_shares": 2, "stale_shares": 4, "stale_share_replies": 1, "pending_shares": 3}
         model.ingest(json.dumps(snapshot))
         rows = dict(dashboard.pool_pipeline_rows(model.stratum, model.native["counters"]))
         self.assertEqual(rows["Pool accepted"], "30")
         self.assertEqual(rows["Pool rejected"], "2")
-        self.assertEqual(rows["Stale · included in rejected"], "1")
+        self.assertEqual(rows["Pool stale share replies"], "1")
         self.assertEqual(rows["Pending share replies"], "3")
         self.assertTrue(rows["Block confirmations"].startswith("N/A"))
         from nexus_presenter import build_presenter_frame

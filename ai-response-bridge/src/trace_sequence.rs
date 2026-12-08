@@ -245,8 +245,8 @@ pub fn attn_child_weights(tier: u8, rec: &TraceRecord, seed: &Hash, body: &[u8])
     use keryx_verifiable_inference::opening::inner_body;
     let m = TierManifest::for_attn(tier)?;
     let dv = draw_attn(&m, rec, seed)?.dv;
-    let op = inner_body(body).as_deref().and_then(AttnOpening::decode)?;
-    child_weights(&decode_partials(&op.partials, dv)?)
+    let (_, partials) = inner_body(body).as_deref().and_then(keryx_verifiable_inference::opening::attn_phase)?;
+    child_weights(&decode_partials(&partials, dv)?)
 }
 
 /// Children of the node of `path` of the attention point of `seed`.

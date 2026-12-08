@@ -16,6 +16,21 @@ import time
 from urllib.parse import urlparse
 from nexus_agent_api import ROOT, atomic_json
 
+# Mainnet DAA in keryx-node v1.6.9-PoM (feeeaad8).
+H18_ACTIVATION_DAA = 171_205_000
+
+
+def pool_trace_status(stratum: dict) -> str:
+    if stratum.get("pool_trace_ready") is True:
+        return "Verified"
+    daa = stratum.get("active_daa_score")
+    if type(daa) is not int or daa <= 0:
+        return "Waiting for job DAA"
+    if daa >= H18_ACTIVATION_DAA:
+        return "H18 trace unavailable"
+    return "Not qualified"
+
+
 URL_RE = re.compile(
     r"^(?:(?:stratum\+tcp|stratum\+ssl|stratum\+tls|stratum|tcp|ssl|tls)://)?"
     r"(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?/?$"
@@ -775,6 +790,31 @@ def reorder_pools(ordered_ids: list[str], auto_restart: bool = False) -> dict:
     return res
 
 
+def _is_unit_masked(unit_name: str) -> bool:
+    try:
+        res = subprocess.run(["/usr/bin/systemctl", "--user", "is-enabled", unit_name], capture_output=True, text=True, timeout=3)
+        return "masked" in res.stdout
+    except Exception:
+        return False
+
+
+def _is_worker_running(worker_name: str) -> bool:
+    try:
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                if Path(os.readlink(entry / 'exe')).name.removesuffix(' (deleted)') == worker_name:
+                    return True
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return False
+
+
 def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
     """Forcibly and automatically restart the production miner service and native worker."""
     if os.environ.get("NEXUS_SKIP_AUTO_RESTART") == "1":
@@ -812,6 +852,7 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
 
     unit = "nexus-v002-production.service"
     amd_unit = "nexus-rx570.service"
+    amd_launcher = str(Path.home() / ".local/bin/nexus-rx570")
     systemctl = "/usr/bin/systemctl"
 
     nvidia_enabled = True
@@ -844,21 +885,10 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
             subprocess.run([systemctl, "--user", "stop", amd_unit], capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
+        subprocess.run(["/usr/bin/pkill", "-15", "-u", str(os.getuid()), "-f", "nexus-live-vulkan-worker"], capture_output=True)
         stop_deadline = time.monotonic() + 3.0
         while time.monotonic() < stop_deadline:
-            vulk_found = False
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdecimal():
-                    continue
-                try:
-                    if entry.stat().st_uid != os.getuid():
-                        continue
-                    if Path(os.readlink(entry / 'exe')).name.removesuffix(' (deleted)') == 'nexus-live-vulkan-worker':
-                        vulk_found = True
-                        break
-                except (OSError, ValueError):
-                    continue
-            if not vulk_found:
+            if not _is_worker_running('nexus-live-vulkan-worker'):
                 break
             time.sleep(0.2)
         if force:
@@ -869,12 +899,24 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
             pass
         amd_started = False
         if amd_enabled:
-            try:
-                res = subprocess.run([systemctl, "--user", "start", amd_unit], capture_output=True, text=True, timeout=15)
-                if res.returncode == 0:
-                    amd_started = True
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if _is_unit_masked(amd_unit):
+                stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                log_file = ROOT / f"logs/nexus-rx570-{stamp}.log"
+                try:
+                    with open(log_file, "a") as f_out:
+                        res = subprocess.run(["/usr/bin/setsid", "-f", amd_launcher],
+                                             stdin=subprocess.DEVNULL, stdout=f_out, stderr=subprocess.STDOUT, timeout=10)
+                    if res.returncode == 0:
+                        amd_started = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            else:
+                try:
+                    res = subprocess.run([systemctl, "--user", "start", amd_unit], capture_output=True, text=True, timeout=15)
+                    if res.returncode == 0:
+                        amd_started = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
         try:
             handoff_file = ROOT / "state/gpu-devices/handoff.json"
             with open(handoff_file, "w") as f:
@@ -889,13 +931,18 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
         is_active = False
         poll_deadline = time.monotonic() + 5.0
         while time.monotonic() < poll_deadline:
-            try:
-                chk = subprocess.run([systemctl, "--user", "is-active", amd_unit], capture_output=True, text=True, timeout=3)
-                if chk.stdout.strip() == "active":
+            if _is_unit_masked(amd_unit):
+                if _is_worker_running("nexus-live-vulkan-worker"):
                     is_active = True
                     break
-            except (OSError, subprocess.SubprocessError):
-                pass
+            else:
+                try:
+                    chk = subprocess.run([systemctl, "--user", "is-active", amd_unit], capture_output=True, text=True, timeout=3)
+                    if chk.stdout.strip() == "active":
+                        is_active = True
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
             time.sleep(0.3)
         return {
             "restarted": amd_started if amd_enabled else True,
@@ -912,21 +959,10 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
             subprocess.run([systemctl, "--user", "stop", unit], capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
+        subprocess.run(["/usr/bin/pkill", "-15", "-u", str(os.getuid()), "-f", "nexus-live-cuda-worker"], capture_output=True)
         stop_deadline = time.monotonic() + 3.0
         while time.monotonic() < stop_deadline:
-            cuda_found = False
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdecimal():
-                    continue
-                try:
-                    if entry.stat().st_uid != os.getuid():
-                        continue
-                    if Path(os.readlink(entry / 'exe')).name.removesuffix(' (deleted)') == 'nexus-live-cuda-worker':
-                        cuda_found = True
-                        break
-                except (OSError, ValueError):
-                    continue
-            if not cuda_found:
+            if not _is_worker_running('nexus-live-cuda-worker'):
                 break
             time.sleep(0.2)
         if force:
@@ -952,12 +988,21 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
             pass
         nvidia_started = False
         if nvidia_enabled:
-            try:
-                res = subprocess.run([systemctl, "--user", "start", unit], capture_output=True, text=True, timeout=15)
-                if res.returncode == 0:
-                    nvidia_started = True
-            except (OSError, subprocess.SubprocessError):
-                pass
+            if _is_unit_masked(unit):
+                start_script = ROOT / "scripts/nexus_candidate_start.fish"
+                try:
+                    res = subprocess.run(["/usr/bin/fish", str(start_script)], capture_output=True, text=True, timeout=10)
+                    if res.returncode == 0:
+                        nvidia_started = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            else:
+                try:
+                    res = subprocess.run([systemctl, "--user", "start", unit], capture_output=True, text=True, timeout=15)
+                    if res.returncode == 0:
+                        nvidia_started = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
         try:
             handoff_file = ROOT / "state/gpu-devices/handoff.json"
             with open(handoff_file, "w") as f:
@@ -972,13 +1017,18 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
         is_active = False
         poll_deadline = time.monotonic() + 5.0
         while time.monotonic() < poll_deadline:
-            try:
-                chk = subprocess.run([systemctl, "--user", "is-active", unit], capture_output=True, text=True, timeout=3)
-                if chk.stdout.strip() == "active":
+            if _is_unit_masked(unit):
+                if _is_worker_running("nexus-live-cuda-worker"):
                     is_active = True
                     break
-            except (OSError, subprocess.SubprocessError):
-                pass
+            else:
+                try:
+                    chk = subprocess.run([systemctl, "--user", "is-active", unit], capture_output=True, text=True, timeout=3)
+                    if chk.stdout.strip() == "active":
+                        is_active = True
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    pass
             time.sleep(0.3)
         return {
             "restarted": nvidia_started if nvidia_enabled else True,
@@ -996,27 +1046,14 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
             subprocess.run([systemctl, "--user", "stop", u], capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
+    for worker_name in ("nexus-live-cuda-worker", "nexus-live-vulkan-worker"):
+        subprocess.run(["/usr/bin/pkill", "-15", "-u", str(os.getuid()), "-f", worker_name], capture_output=True)
 
     # Step 2: Ensure any lingering worker processes are fully terminated
     stop_deadline = time.monotonic() + 4.0
     known_workers = {'nexus-live-cuda-worker', 'nexus-live-vulkan-worker'}
     while time.monotonic() < stop_deadline:
-        workers_found = False
-        try:
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdecimal():
-                    continue
-                try:
-                    if entry.stat().st_uid != os.getuid():
-                        continue
-                    exe = Path(os.readlink(entry / 'exe')).name.removesuffix(' (deleted)')
-                    if exe in known_workers:
-                        workers_found = True
-                        break
-                except (OSError, ValueError):
-                    continue
-        except OSError:
-            pass
+        workers_found = any(_is_worker_running(w) for w in known_workers)
         if not workers_found:
             break
         if force and time.monotonic() > stop_deadline - 2.5:
@@ -1051,23 +1088,44 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
     # Step 5: Start enabled services
     nvidia_started = False
     if nvidia_enabled:
-        try:
-            subprocess.run([systemctl, "--user", "reset-failed", unit], capture_output=True, timeout=5)
-            res = subprocess.run([systemctl, "--user", "start", unit], capture_output=True, text=True, timeout=15)
-            if res.returncode == 0:
-                nvidia_started = True
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if _is_unit_masked(unit):
+            start_script = ROOT / "scripts/nexus_candidate_start.fish"
+            try:
+                res = subprocess.run(["/usr/bin/fish", str(start_script)], capture_output=True, text=True, timeout=10)
+                if res.returncode == 0:
+                    nvidia_started = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            try:
+                subprocess.run([systemctl, "--user", "reset-failed", unit], capture_output=True, timeout=5)
+                res = subprocess.run([systemctl, "--user", "start", unit], capture_output=True, text=True, timeout=15)
+                if res.returncode == 0:
+                    nvidia_started = True
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     amd_started = False
     if amd_enabled:
-        try:
-            subprocess.run([systemctl, "--user", "reset-failed", amd_unit], capture_output=True, timeout=5)
-            res = subprocess.run([systemctl, "--user", "start", amd_unit], capture_output=True, text=True, timeout=15)
-            if res.returncode == 0:
-                amd_started = True
-        except (OSError, subprocess.SubprocessError):
-            pass
+        if _is_unit_masked(amd_unit):
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            log_file = ROOT / f"logs/nexus-rx570-{stamp}.log"
+            try:
+                with open(log_file, "a") as f_out:
+                    res = subprocess.run(["/usr/bin/setsid", "-f", amd_launcher],
+                                         stdin=subprocess.DEVNULL, stdout=f_out, stderr=subprocess.STDOUT, timeout=10)
+                if res.returncode == 0:
+                    amd_started = True
+            except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            try:
+                subprocess.run([systemctl, "--user", "reset-failed", amd_unit], capture_output=True, timeout=5)
+                res = subprocess.run([systemctl, "--user", "start", amd_unit], capture_output=True, text=True, timeout=15)
+                if res.returncode == 0:
+                    amd_started = True
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     # Step 6: Write handoff confirmation
     try:
@@ -1086,13 +1144,22 @@ def restart_miner(force: bool = True, target_device: str | None = None) -> dict:
     check_unit = unit if nvidia_enabled else (amd_unit if amd_enabled else unit)
     poll_deadline = time.monotonic() + 5.0
     while time.monotonic() < poll_deadline:
-        try:
-            chk = subprocess.run([systemctl, "--user", "is-active", check_unit], capture_output=True, text=True, timeout=3)
-            if chk.stdout.strip() == "active":
+        if nvidia_enabled and _is_unit_masked(unit):
+            if _is_worker_running("nexus-live-cuda-worker"):
                 is_active = True
                 break
-        except (OSError, subprocess.SubprocessError):
-            pass
+        elif amd_enabled and _is_unit_masked(amd_unit):
+            if _is_worker_running("nexus-live-vulkan-worker"):
+                is_active = True
+                break
+        else:
+            try:
+                chk = subprocess.run([systemctl, "--user", "is-active", check_unit], capture_output=True, text=True, timeout=3)
+                if chk.stdout.strip() == "active":
+                    is_active = True
+                    break
+            except (OSError, subprocess.SubprocessError):
+                pass
         time.sleep(0.3)
 
     return {

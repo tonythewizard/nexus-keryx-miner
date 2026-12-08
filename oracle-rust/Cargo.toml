@@ -5,11 +5,17 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-keryx-consensus-core = { path = "../_deps/keryx-node-16d1864d835a/consensus/core" }
-keryx-math = { path = "../_deps/keryx-node-16d1864d835a/math" }
+keryx-consensus-core = { path = "../_deps/keryx-node-feeeaad8313c/consensus/core" }
+keryx-inference = { path = "../_deps/keryx-node-feeeaad8313c/inference" }
+keryx-math = { path = "../_deps/keryx-node-feeeaad8313c/math" }
+keryx-verifiable-inference = { path = "../_deps/keryx-node-feeeaad8313c/verifiable-inference" }
 blake3 = "1"
 libc = "0.2"
 borsh = { version = "1.5.1", features = ["derive"] }
+
+[dev-dependencies]
+keryx-verifiable-inference = { path = "../_deps/keryx-node-feeeaad8313c/verifiable-inference", features = ["testkit"] }
+secp256k1 = "0.29"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

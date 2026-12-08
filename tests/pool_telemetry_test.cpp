@@ -12,6 +12,10 @@ Object parse(const std::string &s){Object o;check(google::protobuf::util::JsonSt
 std::string method(const std::string&s){return parse(s).fields().at("method").string_value();}
 std::uint64_t id(const std::string&s){return static_cast<std::uint64_t>(parse(s).fields().at("id").number_value());}
 void reply(StratumV4Client &c,std::uint64_t n,std::string_view body){check(c.process_inbound_line("{\"id\":"+std::to_string(n)+","+std::string(body)+"}"),"reply not handled");}
+void notify(StratumV4Client &client, std::uint64_t daa) {
+ check(client.process_inbound_line("{\"method\":\"mining.notify\",\"params\":[\"synthetic\",[1,2,3,4],1794413398646," +
+       std::to_string(daa) + ",489221514]}"), "synthetic job rejected");
+}
 std::string authorize(StratumV4Client &c,Clock::time_point now){
  check(c.connect_and_handshake_once(),"mock handshake failed");auto h=c.take_outbound_wire_log();check(h.size()==2,"handshake sent unsolicited metadata");
  check(parse(h[0]).fields().at("params").list_value().values(0).string_value()==nexus_pool_agent,"Nexus impersonated another miner");
@@ -40,8 +44,8 @@ int main(){try{
    const bool expected=h16&&std::string_view(host).ends_with(".suprnova.cc");
    const bool expected_kp=std::string_view(host)=="s1.keryxpool.com"||std::string_view(host)=="keryxpool.com"||std::string_view(host)=="communistpool.com";
    std::string expected_agent=nexus_pool_agent;
-   if(expected)expected_agent="keryx-miner/0.6.1-compatible (Nexus/0.0.5-dev; native-H16)";
-   else if(expected_kp)expected_agent="keryx-miner/0.6.1";
+   if(expected)expected_agent="keryx-miner/0.6.4-compatible (Nexus/0.0.5-dev; native-H18)";
+   else if(expected_kp)expected_agent="keryx-miner/0.6.4";
    check(agent==expected_agent,"compatibility agent scope/admission incorrect");
   }
  }
@@ -74,6 +78,15 @@ int main(){try{
  reply(c,id(next),"\"result\":false,\"error\":null");check(c.telemetry_snapshot().pool_telemetry_state=="REJECTED","negative metadata result accepted");
  c.set_ai_inference_busy(false);
  c.qualify_pool_ai();
+ check(!c.telemetry_snapshot().pool_trace_ready, "trace advertised before the first job");
+ check(c.process_inbound_line(R"({"id":76,"method":"mining.ai_request","params":[]})") &&
+       !c.take_pool_ai() && c.take_outbound_wire_log().empty(),
+       "DAA-dependent request did not wait for the first job");
+ notify(c, keryx::nexus::consensus::pom_v5_activation_daa);
+ check(c.telemetry_snapshot().pool_trace_ready, "pre-H18 job did not enable qualified traces");
+ const auto deferred = c.take_pool_ai();
+ check(deferred && deferred->request_id == 76 && deferred->job_daa == keryx::nexus::consensus::pom_v5_activation_daa,
+       "waiting request did not inherit the first job DAA");
  c.poll_pool_extensions(t+std::chrono::seconds(152));c.take_outbound_wire_log();
  check(c.process_inbound_line("{\"method\":\"mining.ai_request\",\"params\":[]}"),"qualified AI request unhandled");
  auto task=c.take_pool_ai();check(task.has_value(),"qualified AI request not queued");
@@ -91,7 +104,59 @@ int main(){try{
   check(frames.size()==1&&id(frames[0])==77&&e.values(0).number_value()==46,"unserved AI request not declined as busy");}
  check(c.process_inbound_line("{\"id\":78,\"method\":\"mining.ai_opening\",\"params\":[]}"),"identified opening unhandled");
  auto opening=c.take_pool_ai();check(opening&&!c.decline_pool_ai(*opening)&&c.take_outbound_wire_log().empty(),"audit opening declined as busy");
+ const auto live_request = [&](char model, unsigned id) {
+  check(c.process_inbound_line("{\"id\":" + std::to_string(id) +
+        ",\"method\":\"mining.ai_request\",\"params\":[0,0,0,\"" +
+        std::string(64, model) + "\",0]}"), "replay-time request not handled");
+ };
+ const auto check_wait = [](const auto &message, std::chrono::seconds wait) {
+  check(message && message->busy_deadline &&
+        *message->busy_deadline - message->received_at == wait, "wrong replay wait budget");
+ };
+ c.set_ai_inference_busy(true);
+ live_request('4', 100);
+ check(!c.pool_ai_replay_yield_requested(), "different model preempted opening");
+ c.set_ai_inference_busy(false);
+ check_wait(c.take_pool_ai(), std::chrono::seconds(5));
+ for (unsigned attempt = 0; attempt < 2; ++attempt) {
+  c.set_ai_inference_busy(true);
+  live_request('3', 101 + attempt);
+  check(c.pool_ai_replay_yield_requested(), "same model did not preempt opening");
+  c.finish_pool_ai_replay(*opening, true);
+  c.set_ai_inference_busy(false);
+  auto live = c.take_pool_ai();
+  check(live && live->request_id == 101 + attempt, "replay resumed before live request");
+  check_wait(live, std::chrono::seconds(20));
+  opening = c.take_pool_ai();
+  check(opening && opening->request_id == 78 && opening->yield_count == attempt + 1,
+        "yielded opening did not resume with its original identity");
+ }
+ c.set_ai_inference_busy(true);
+ live_request('3', 103);
+ check(!c.pool_ai_replay_yield_requested(), "opening yielded more than twice");
+ c.finish_pool_ai_replay(*opening, false);
+ c.set_ai_inference_busy(false);
+ check_wait(c.take_pool_ai(), std::chrono::seconds(5));
+ c.set_ai_inference_busy(true);
+ check(c.process_inbound_line("{\"id\":79,\"method\":\"mining.ai_request\",\"params\":[]}"),"busy request unhandled");
+ check(!c.take_pool_ai()&&c.take_outbound_wire_log().empty(),"busy request did not wait");
+ c.set_ai_inference_busy(false);
+ auto resumed=c.take_pool_ai();
+ check(resumed&&resumed->request_id==79u,"waiting request lost after release");
+ c.set_ai_inference_busy(true);
+ check(c.process_inbound_line("{\"id\":80,\"method\":\"mining.ai_request\",\"params\":[]}"),"busy expiry request unhandled");
+ c.poll_pool_extensions(std::chrono::steady_clock::now()+std::chrono::seconds(31));
+ frames=c.take_outbound_wire_log();
+ check(!frames.empty()&&id(frames.front())==80u&&
+       parse(frames.front()).fields().at("error").list_value().values(0).number_value()==46,
+       "expired request did not receive busy");
+ c.set_ai_inference_busy(false);
+ check(!c.take_pool_ai(),"expired request was dispatched");
  check(c.telemetry_snapshot().rejected_shares==0,"AI decline counted as rejected share");
+ c.record_local_stale_drop("synthetic-job", 1, "proof");
+ const auto separated=c.telemetry_snapshot();
+ check(separated.stale_shares==1&&separated.stale_share_replies==0,
+       "local stale discard counted as a pool reply");
  auto json=pool_metrics_json(cfg.pool_telemetry,0,{},std::numeric_limits<std::uint64_t>::max(),0,0,false);
  check(json.find("18446744073709551615")!=std::string::npos,"u64 receipt count rounded through double");
  auto invalid=cfg.pool_telemetry;invalid.devices.push_back(invalid.devices[0]);bool denied=false;
@@ -99,6 +164,7 @@ int main(){try{
  {
   StratumV4Client w(cfg);w.enable_loopback_test_mode(true);const auto hi=authorize(w,t);
   reply(w,id(hi),"\"result\":true,\"error\":null");w.qualify_pool_ai();
+  notify(w, keryx::nexus::consensus::pom_v5_activation_daa);
   w.poll_pool_extensions(t+std::chrono::seconds(1));w.take_outbound_wire_log();
   w.set_pool_mining_available(false);w.poll_pool_extensions(t+std::chrono::seconds(2));
   const auto withdrawn=w.take_outbound_wire_log();bool empty_caps=false,empty_models=false;
@@ -112,5 +178,23 @@ int main(){try{
   check(w.process_inbound_line("{\"method\":\"mining.ai_opening\",\"params\":[]}"),"retained opening unhandled");
   check(w.take_pool_ai().has_value(),"OOM withdrawal abandoned retained openings");
  }
+ check(c.process_inbound_line(R"({"id":81,"method":"mining.ai_request","params":[]})"), "queued request unhandled");
+ const auto h18 = keryx::nexus::consensus::h18_activation_daa;
+ notify(c, h18);
+ const auto h18_generation = c.current_generation();
+ notify(c, h18 - 1);
+ check(c.current_generation() == h18_generation && c.current_job()->daa_score == h18,
+       "late pre-H18 notify replaced the H18 job");
+ check(!c.take_pool_ai() && !c.telemetry_snapshot().pool_trace_ready,
+       "H18 reused the pre-H18 dispatcher for a queued request");
+ frames = c.take_outbound_wire_log();
+ check(frames.size() == 1 && id(frames.front()) == 81, "retired request was silently dropped");
+ check(!c.submit_pool_ai_result(task->scope, R"({"method":"mining.ai_response","params":[]})", task->job_daa),
+       "an in-flight answer from the retired route was sent");
+ c.poll_pool_extensions(t+std::chrono::seconds(153));
+ frames = c.take_outbound_wire_log();
+ check(!frames.empty() && method(frames.front()) == "mining.declare_capabilities" &&
+       parse(frames.front()).fields().at("params").list_value().values_size() == 0,
+       "H18 did not withdraw pre-H18 capabilities");
  std::cout<<"POOL_TELEMETRY=PASS honest_agent=true post_auth=true measured_rate=true stale_omitted=true pause_zero=true receipt_isolation=true reconnect_reset=true bounded_identity=true mainnet_shares=0\n";return 0;
 }catch(const std::exception&e){std::cerr<<"POOL_TELEMETRY=FAIL "<<e.what()<<'\n';return 1;}}

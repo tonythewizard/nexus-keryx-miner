@@ -93,7 +93,7 @@ pub(crate) fn guard(f: impl FnOnce() -> Result<(), String>) -> i32 {
 pub(crate) unsafe fn output(bytes: Vec<u8>, out: *mut Buffer) -> Result<(), String> {
     unsafe { output_bounded(bytes, out, CAP) }
 }
-unsafe fn output_bounded(bytes: Vec<u8>, out: *mut Buffer, cap: usize) -> Result<(), String> {
+pub(crate) unsafe fn output_bounded(bytes: Vec<u8>, out: *mut Buffer, cap: usize) -> Result<(), String> {
     if out.is_null() || bytes.len() > cap {
         return Err("invalid output budget".into());
     }

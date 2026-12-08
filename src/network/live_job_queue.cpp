@@ -50,6 +50,8 @@ LiveJobQueue::PublishResult LiveJobQueue::publish(TemplateFields fields) {
     throw std::invalid_argument("live job queue requires a complete template snapshot");
   std::lock_guard lock(mutex_);
   if (closed_) throw std::logic_error("cannot publish to a closed live job queue");
+  if (fields.network == "mainnet" && !model_era_.admit(fields.daa_score))
+    return PublishResult::RetiredEra;
   // The response envelope contains a per-request RPC id. Deduplicate the actual
   // consensus job, not that transport id, otherwise an identical template fetched
   // after reconnect is falsely treated as a new generation.

@@ -536,13 +536,22 @@ std::vector<std::uint8_t> H15AuditClient::open_pool_capture(std::span<const std:
   need(nexus_h15_open(capture.ptr,&p.api,seed.data(),response.data(),path.data(),path.size(),
        previous.data(),previous.size(),&out.b)==0,"Pool opening replay/verification failed");
   auto pieces=unbundle(std::span(out.b.data,out.b.length));
-  if(!path.empty()){need(pieces.size()==1,"Pool attention phase cardinality mismatch");return std::move(pieces[0]);}
+  if (!path.empty()) {
+    need(pieces.size() == 1, "Pool attention phase cardinality mismatch");
+    const auto &phase = pieces.front();
+    need(nexus_ai_attention_phase_matches(phase.data(), phase.size(), response.data(),
+                                          path.data(), path.size()) == 1,
+         "Pool attention phase response or path mismatch");
+    return std::move(pieces.front());
+  }
   return buffer_bytes(out.b);
 }
 AiTracedAnswer H15AuditClient::infer(std::string_view prompt,
                                      std::uint32_t max_tokens,
-                                     const Hash &request) {
-  need(prompt.size() <= 1U << 20 && max_tokens > 0 && max_tokens <= 4096,
+                                     const Hash &request,
+                                     std::optional<std::uint32_t> pool_prompt_len) {
+  const auto prompt_cap = (pool_prompt_len ? 3U : 1U) << 20;
+  need(prompt.size() <= prompt_cap && max_tokens > 0 && max_tokens <= 4096,
        "H15 prompt/token bounds");
   auto &p = *impl_;
   std::lock_guard lock(p.mutex);
@@ -553,10 +562,11 @@ AiTracedAnswer H15AuditClient::infer(std::string_view prompt,
   struct ScratchRelease {
     opoi::StockLlamaRuntime &rt;
     ~ScratchRelease() noexcept {
+      try { rt.configure_sequence({}, 0, 0, 0, 0); } catch (...) {}
       try { rt.use_task_context(); } catch (...) {}
     }
   } scratch_release{p.runtime};
-  p.configure();
+  p.configure(pool_prompt_len ? *pool_prompt_len / 16 + 16 : 0);
   std::array<std::int32_t, 256> tokens{};
   std::size_t n = tokens.size();
   std::uint32_t head = 0;
@@ -566,33 +576,34 @@ AiTracedAnswer H15AuditClient::infer(std::string_view prompt,
   std::string working_prompt(prompt);
   const auto context=std::min(8192U,p.runtime.trace_allocated_context());
   const std::size_t budget = opoi::prompt_budget(context, std::min(max_tokens,context/2));
-  if (working_prompt.size() > budget && budget > 0) {
+  if (!pool_prompt_len && working_prompt.size() > budget && budget > 0) {
     if (auto cut = opoi::head_tail_cut(working_prompt, budget)) {
       working_prompt = std::move(*cut);
     }
   }
 
-  auto [first, rest] = opoi::official_qwen35_trace_prompt(working_prompt);
-  opoi::TracePrefix prefix{std::span(tokens.data(), n), head, rest};
+  const auto generate = [&](std::string_view input) {
+    auto [first, rest] = opoi::official_qwen35_trace_prompt(input);
+    const opoi::TracePrefix prefix{std::span(tokens.data(), n), head, rest};
+    const auto prompt_len = pool_prompt_len.value_or(static_cast<std::uint32_t>(input.size()));
+    return p.runtime.infer_traced(first, &prefix, max_tokens, prompt_len / 16, 10);
+  };
   const auto start = std::chrono::steady_clock::now();
   opoi::TracedGeneration g;
   try {
-    g = p.runtime.infer_traced(
-        first, &prefix, max_tokens,
-        static_cast<std::uint32_t>(working_prompt.size() / 16), 10);
-  } catch (...) {
-    if (auto cut = opoi::head_tail_cut(working_prompt, budget > 256 ? budget / 2 : 256)) {
-      working_prompt = std::move(*cut);
-      auto [f, r] = opoi::official_qwen35_trace_prompt(working_prompt);
-      first = std::move(f);
-      rest = std::move(r);
-      prefix.rest = rest;
-      g = p.runtime.infer_traced(
-          first, &prefix, max_tokens,
-          static_cast<std::uint32_t>(working_prompt.size() / 16), 10);
-    } else {
+    g = generate(working_prompt);
+  } catch (const std::exception &error) {
+    const auto retry_budget = opoi::prompt_budget(context, max_tokens);
+    if (pool_prompt_len &&
+        (!dynamic_cast<const opoi::TraceContextOverflow *>(&error) ||
+         *pool_prompt_len > retry_budget || retry_budget < 5)) {
       throw;
     }
+    auto cut = opoi::head_tail_cut(
+        working_prompt, pool_prompt_len ? retry_budget : std::max<std::size_t>(256, budget / 2));
+    if (!cut) throw;
+    working_prompt = std::move(*cut);
+    g = generate(working_prompt);
   }
   need(g.sequence_roots.has_value(), "H15 sequence roots missing");
   NexusH15Capture raw{
@@ -610,13 +621,14 @@ AiTracedAnswer H15AuditClient::infer(std::string_view prompt,
       0.001,
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
           .count());
-  need(nexus_h15_capture(
+  if (nexus_h15_capture(
            &raw, 0, request.data(), max_tokens,
-           static_cast<std::uint32_t>(working_prompt.size()),
+           pool_prompt_len.value_or(static_cast<std::uint32_t>(working_prompt.size())),
            reinterpret_cast<const std::uint8_t *>(result.answer.data()),
            result.answer.size(), secs, &p.capture,
-           result.commitment.data()) == 0,
-       "H15 captured trace/prefix/response bounds failed");
+           result.commitment.data()) != 0) {
+    throw std::runtime_error(std::string("H15 capture failed: ") + nexus_h15_error());
+  }
   Buffer plain;
   need(nexus_h15_plaintext(p.capture, &plain.b) == 0,
        "H15 token plaintext failed");

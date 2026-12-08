@@ -26,6 +26,20 @@ int main() {
   require(ai.find("\"pause_reason\":\"AI_INFERENCE\"") != std::string::npos &&
           ai.find("\"inference\":\"RUNNING\"") != std::string::npos,
           "H15 restore must not clear an intervening AI pause");
+  {
+    NativePomTelemetry::ScopedAiActivity replay(telemetry, NativePomTelemetry::AiActivity::AuditReplay);
+    require(telemetry.json_snapshot(start).find("\"ai_activity\":\"audit_replay\"") != std::string::npos,
+            "opening replay must be visible while PoM is paused");
+    {
+      NativePomTelemetry::ScopedAiActivity inference(telemetry, NativePomTelemetry::AiActivity::Inference);
+      require(telemetry.json_snapshot(start).find("\"ai_activity\":\"inference\"") != std::string::npos,
+              "live inference must take precedence in activity reporting");
+    }
+    require(telemetry.json_snapshot(start).find("\"ai_activity\":\"audit_replay\"") != std::string::npos,
+            "inference completion must preserve outstanding replay activity");
+  }
+  require(telemetry.json_snapshot(start).find("\"ai_activity\":\"idle\"") != std::string::npos,
+          "completed AI work must clear activity");
   telemetry.set_pom_backend("vulkan-jit");
   require(telemetry.json_snapshot(start).find("\"pom_backend\":\"vulkan-jit\"") != std::string::npos,
           "every snapshot must identify the actual execution backend");
@@ -113,9 +127,9 @@ int main() {
           after_resume.gpu_work_units_completed == after_retry.gpu_work_units_completed,
           "AI pause and PoM resume must not reset cumulative work");
   const auto stale_rate = telemetry.sample_rates(start + 61'000'000'000ULL);
-  require(stale_rate.valid_stale_work_fraction && stale_rate.stale_work_fraction > 0.0000332 &&
-          stale_rate.stale_work_fraction < 0.0000334,
-          "stale work fraction must use stale candidate discards over completed work");
+  require(stale_rate.valid_stale_work_fraction && stale_rate.stale_work_fraction > 0.0000166 &&
+          stale_rate.stale_work_fraction < 0.0000167,
+          "stale work fraction must exclude stale proof counts");
   const auto invalid_clock = telemetry.sample_rates(start - 1);
   require(!invalid_clock.valid_1s && !invalid_clock.valid_10s && !invalid_clock.valid_60s,
           "backwards timestamp must not produce a valid rate");

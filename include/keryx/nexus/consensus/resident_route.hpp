@@ -26,14 +26,16 @@ inline bool canonical_blob_matches(std::span<const CanonicalTensorSlot> tensors,
   if(!base || base%16 || !bytes || bytes>UINT64_MAX-base || tensors.empty())return false;
   std::uint64_t offset=0;
   for(const auto &t:tensors) {
-    if(!t.address || t.bytes%32 || t.bytes>bytes-offset)return false;
+    const std::uint64_t chunk_bytes=(t.bytes/32ULL)*32ULL;
+    if(!chunk_bytes)continue;
+    if(chunk_bytes>bytes-offset)return false;
     if(t.device) {
-      if(t.bytes>UINT64_MAX-t.address)return false;
+      if(!t.address || chunk_bytes>UINT64_MAX-t.address)return false;
       if(t.address>=base && t.address<base+bytes) {
-        if(t.address!=base+offset || t.bytes>base+bytes-t.address)return false;
-      } else if(t.address<base && t.bytes>base-t.address)return false;
+        if(t.address!=base+offset || chunk_bytes>base+bytes-t.address)return false;
+      } else if(t.address<base && chunk_bytes>base-t.address)return false;
     }
-    offset+=t.bytes;
+    offset+=chunk_bytes;
   }
   return offset==bytes;
 }

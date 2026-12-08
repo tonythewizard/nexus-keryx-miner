@@ -7,6 +7,11 @@ use keryx_consensus_core::{
 use keryx_math::Uint256;
 use std::{env, fs, path::Path};
 mod cuda_batch;
+mod attention;
+mod decision;
+mod recurrent;
+mod residual;
+mod trace_piece;
 mod v5;
 mod gguf_index;
 mod platform;
@@ -67,7 +72,7 @@ fn header_fixture(path: &Path) {
     parents.push(vec![Hash::from_bytes([0x33; 32])]);
     parents.push(vec![Hash::from_bytes([0x33; 32])]);
     let mut header = Header::new_finalized(
-        1,
+        keryx_consensus_core::constants::BLOCK_VERSION,
         parents,
         Hash::from_bytes([0x44; 32]),
         Hash::from_bytes([0x55; 32]),
@@ -114,11 +119,21 @@ fn header_fixture(path: &Path) {
     u32le(&mut out, bits.len() as u32);
     for b in bits {
         u32le(&mut out, b);
-        out.extend_from_slice(&Uint256::from_compact_target_bits(b).to_le_bytes());
+        // The released Uint256 shift wraps the width. Its debug operator asserts
+        // on out-of-range shifts, so use the explicit wrapping operation there.
+        let exponent = b >> 24;
+        let mantissa = b & 0x00ff_ffff;
+        let target = if exponent >= 35 && mantissa <= 0x007f_ffff {
+            Uint256::from_u64(u64::from(mantissa)).wrapping_shl(8 * (exponent - 3))
+        } else {
+            Uint256::from_compact_target_bits(b)
+        };
+        out.extend_from_slice(&target.to_le_bytes());
     }
     for tiers in [
         keryx_consensus_core::config::params::POM_TIERS_H6,
         keryx_consensus_core::config::params::POM_TIERS_H14,
+        keryx_consensus_core::config::params::POM_TIERS_H18,
     ] {
         out.push(tiers.len() as u8);
         for tier in tiers {
@@ -229,6 +244,145 @@ fn main() {
         return;
     }
     let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("verify-kev-gpu-fixture") {
+        if args.len() != 4 {
+            eprintln!("usage: oracle verify-kev-gpu-fixture MANIFEST CAPTURE");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::verify_gpu_fixture(Path::new(&args[2]), Path::new(&args[3])) {
+            eprintln!("Kev GPU fixture rejected: {error}");
+            std::process::exit(1);
+        }
+        println!("KEV_ABI16_GPU_DECISION_OPENING=PASS official_verifier=true submission=false");
+        return;
+    }
+    if let Some(mode @ ("plan-h18-trace" | "plan-h18-trace-weights" | "build-h18-trace")) = args.get(1).map(String::as_str) {
+        if args.len() != 3 {
+            eprintln!("usage: oracle {mode} MANIFEST < TRACE_FRAME");
+            std::process::exit(2);
+        }
+        if let Err(error) = trace_piece::run(
+            Path::new(&args[2]), mode, std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 trace audit rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(mode @ ("plan-h18-attention" | "build-h18-attention")) = args.get(1).map(String::as_str) {
+        if args.len() != 3 {
+            eprintln!("usage: oracle {mode} MANIFEST < ATTENTION_FRAME");
+            std::process::exit(2);
+        }
+        if let Err(error) = attention::run(
+            Path::new(&args[2]), mode == "build-h18-attention", std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 attention audit rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(mode @ ("plan-h18-recurrent" | "build-h18-recurrent")) = args.get(1).map(String::as_str) {
+        if args.len() != 3 {
+            eprintln!("usage: oracle {mode} MANIFEST < RECURRENT_FRAME");
+            std::process::exit(2);
+        }
+        if let Err(error) = recurrent::run(
+            Path::new(&args[2]), mode == "build-h18-recurrent", std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 recurrent audit rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(mode @ ("plan-h18-residual" | "build-h18-residual")) = args.get(1).map(String::as_str) {
+        if args.len() != 3 {
+            eprintln!("usage: oracle {mode} MANIFEST < RESIDUAL_FRAME");
+            std::process::exit(2);
+        }
+        if let Err(error) = residual::run(
+            Path::new(&args[2]), mode == "build-h18-residual",
+            std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 residual rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-h18-replay-decision") {
+        if args.len() != 3 {
+            eprintln!("usage: oracle build-h18-replay-decision MANIFEST < AUDIT_CONTEXT_AND_RECORD");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::build_replay_opening(
+            Path::new(&args[2]), std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 replay opening rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("build-h18-decision") {
+        if args.len() != 3 {
+            eprintln!("usage: oracle build-h18-decision MANIFEST < OPENING_INPUT");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::build_opening(
+            Path::new(&args[2]), std::io::stdin().lock(), std::io::stdout().lock(),
+        ) {
+            eprintln!("H18 opening rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-kev-manifest") {
+        use std::io::Write;
+        if args.len() != 3 {
+            eprintln!("usage: oracle verify-kev-manifest MANIFEST");
+            std::process::exit(2);
+        }
+        let plan = decision::manifest_plan(Path::new(&args[2])).unwrap_or_else(|error| {
+            eprintln!("Kev-4B manifest rejected: {error}");
+            std::process::exit(1);
+        });
+        std::io::stdout().lock().write_all(&plan).expect("write Kev-4B manifest plan");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("render-h18-decision") {
+        if args.len() != 2 {
+            eprintln!("usage: oracle render-h18-decision < REQUEST_FRAME");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::render(std::io::stdin().lock(), std::io::stdout().lock()) {
+            eprintln!("H18 request rejected: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-h18-signed-decision") {
+        if args.len() != 3 {
+            eprintln!("usage: oracle verify-h18-signed-decision CAPTURE");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::verify_signed_file(Path::new(&args[2])) {
+            eprintln!("Signed H18 decision rejected: {error}");
+            std::process::exit(1);
+        }
+        println!("OFFICIAL_H18_SIGNED_DECISION=PASS tier=0");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("verify-h18-decision") {
+        if args.len() != 3 {
+            eprintln!("usage: oracle verify-h18-decision CAPTURE");
+            std::process::exit(2);
+        }
+        if let Err(error) = decision::verify_file(Path::new(&args[2])) {
+            eprintln!("H18 decision rejected: {error}");
+            std::process::exit(1);
+        }
+        println!("OFFICIAL_H18_DECISION=PASS tier=0");
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("verify-index") {
         if args.len() != 4 {
             eprintln!("usage: oracle verify-index MODEL.gguf CANONICAL_INDEX");

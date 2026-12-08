@@ -20,8 +20,15 @@ An authorization refusal retains `AUTH_REJECTED` and the pool's bounded error
 message. Subsequent job/difficulty notifications cannot grant authorization or
 erase the refusal. No capabilities or telemetry are sent before authorization.
 
-The protocol comparison uses Supr v0.16.3, commit
-`cd49fbdd745fbc53d6e35475ded3a955f740945a`:
+The H18 comparison uses Keryx node v1.6.9-PoM (`feeeaad8`), Keryx miner
+v0.6.4-PoM (`d1cf8b5`) and SUPR v0.18.4 (`497d552`). The full pins and release
+ranges are recorded in [the protocol sync notes](upstream-protocol-sync.md).
+
+The table describes the native pre-H18 route. Stratum waits for job DAA
+before dispatching new AI requests, then advertises trace capability only for
+an eligible tier and era. An H18 job withdraws the legacy capability.
+Retained openings still use their original captures. Production Kev-4B
+handling and SUPR v0.18.4 replay yielding are pending.
 
 | Requirement | Native implementation | Qualification boundary |
 | --- | --- | --- |
@@ -61,8 +68,11 @@ establish an exclusive miner-brand requirement. The
 [release](https://github.com/ocminer/keryx-miner-supr/releases/tag/v0.16.3) documents
 per-card H16 tuning; its development benchmarks are not Nexus measurements.
 
-The native traced adapter retains its existing 60 KiB bound per prompt segment.
-Preserving NUL bytes does not establish support for every larger pool request.
+Private prompt inflation is capped at 1 MiB before lossy UTF-8 conversion.
+The trace uses the pool's declared prompt length, or the opened byte length before
+inflation when the field is omitted, capped at 65,536. The worker tries the full
+text first and retries once with UTF-8-safe shortening on context overflow when
+the opened length fits the fitted context budget.
 Do not set `trace_ready` until complete pool AI transport, bounds, persistence,
 reconnect recovery and exact GPU proof replay have been qualified.
 

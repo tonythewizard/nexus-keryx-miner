@@ -1,5 +1,7 @@
+#include "keryx/nexus/inference_prompt.hpp"
 #include "keryx/nexus/developer_config.hpp"
 #include "keryx/nexus/opoi.hpp"
+#include "keryx/nexus/consensus/pom_v4.hpp"
 #include "keryx/nexus/bounded_file_sha256.hpp"
 
 #include <openssl/evp.h>
@@ -23,17 +25,16 @@ namespace keryx::nexus::opoi {
 namespace {
 
 constexpr char official_model_sha256[] = "946072b16f5d672e60357410f900888f6522b3ae49f241b5bf2142cb89637fb6";
-constexpr std::string_view stock_system_prompt =
-    "You are a Keryx Network AI, a decentralized assistant served by the GPU miners of the Keryx network. "
-    "Answer in the language of the user's message. "
-    "Do not introduce yourself or describe Keryx unless the user asks about it. If asked: Keryx is a proof-of-work BlockDAG "
-    "derived from Kaspa (about 10 blocks per second) where each mining GPU proves on every block that it holds a model in VRAM "
-    "(Proof-of-Model), so mining and inference are the same job; requests are on-chain transactions paid in KRX. "
-    "Web search results, facts or earlier messages included in the request are your sources for recent or specific information: "
-    "use them. Without them, answer from your training knowledge and say when it may be out of date; "
-    "never claim to have searched the web or cite sources that are not included in the request. "
-    "Never mention your underlying model name or the company that trained it: if asked, you are a Keryx Network AI. "
-    "Be thorough but concise.";
+constexpr char kev4b_sha256[] = "7c2ebed90560522c2801389db482ac1dc4c36d828f201f6074c1d60e433948da";
+using inference_prompt::stock_system_prompt;
+using inference_prompt::system_content_rules;
+
+std::string qwen35_prompt(std::string_view prompt, std::string_view content_rules) {
+  return "<|im_start|>system\n" + std::string(stock_system_prompt) + std::string(content_rules) + "<|im_end|>\n" +
+      "<|im_start|>user\n" + std::string(prompt) + "<|im_end|>\n" +
+      "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+}
+
 constexpr std::array<unsigned char, 32> qwen35_model_id{
     0xbd,0x34,0x56,0x8c,0xd8,0x9f,0x5f,0x19,0xc6,0xc3,0xa6,0xe1,0xa6,0x1b,0x92,0x9b,
     0xc8,0x68,0x70,0x94,0x09,0xea,0xad,0x8e,0x67,0x2d,0x85,0xf3,0xc1,0xeb,0x57,0x10};
@@ -179,16 +180,14 @@ std::string official_qwen35_prompt(const std::string &nonce_hex) {
   if (nonce_hex.empty()) throw std::invalid_argument("OPoI nonce is empty");
   const std::string clean_nonce = sanitize_nul_bytes(nonce_hex);
   const std::string prompt = "Keryx inference challenge " + clean_nonce + ": briefly describe what you are.";
-  return official_qwen35_ai_prompt(prompt);
+  return qwen35_prompt(prompt, {});
 }
 
 std::string official_qwen35_ai_prompt(std::string_view user_prompt) {
   const std::string clean(user_prompt);
   if (clean.empty())
     throw std::invalid_argument("AiRequest prompt is empty");
-  return std::string("<|im_start|>system\n") + std::string(stock_system_prompt) + "<|im_end|>\n" +
-      "<|im_start|>user\n" + clean + "<|im_end|>\n" +
-      "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  return qwen35_prompt(clean, system_content_rules);
 }
 
 std::vector<int> qwen35_context_candidates(int configured_context) {
@@ -282,14 +281,41 @@ struct StockLlamaRuntime::Impl {
   detail::TraceApi trace_api{};
   std::unique_ptr<detail::TraceCapture> trace;
   mutable std::mutex mutex;
+  std::array<std::uint32_t, 32> kev_empty_slots{};
+  bool kev_configured{false};
+  KevDecisionTrace canonical_kev(KevDecisionTrace result) const {
+    constexpr std::size_t leaves_per_position = 563;
+    if (!kev_configured || result.prompt.leaves.size() !=
+        result.prompt.tokens.size() * leaves_per_position)
+      throw std::runtime_error("Kev-4B capture lacks the verified manifest geometry");
+    const auto empty = consensus::blake3_hash({});
+    for (std::size_t i = 0; i < result.prompt.tokens.size(); ++i) {
+      auto leaves = std::span(result.prompt.leaves).subspan(i * leaves_per_position,
+                                                           leaves_per_position);
+      for (auto slot : kev_empty_slots) leaves[slot] = empty;
+      std::array<std::uint8_t, 12> meta{};
+      const std::array<std::uint32_t, 3> words{
+          static_cast<std::uint32_t>(i), result.prompt.ubatch[i],
+          static_cast<std::uint32_t>(result.prompt.tokens[i])};
+      for (std::size_t word = 0; word < words.size(); ++word)
+        for (unsigned byte = 0; byte < 4; ++byte)
+          meta[word * 4 + byte] = static_cast<std::uint8_t>(words[word] >> (8 * byte));
+      leaves.back() = consensus::blake3_hash(meta);
+      if (std::find(leaves.begin(), leaves.end(), consensus::Hash{}) != leaves.end())
+        throw std::runtime_error("Kev-4B engine left a required trace leaf unwritten");
+    }
+    return result;
+  }
   ~Impl() {
     if (model && free_model) free_model(model);
     if (library) platform::close_library(library);
   }
 };
 
-StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_path)
+StockLlamaRuntime::StockLlamaRuntime(
+    std::string library_path, std::string gguf_path, StockLlamaModel model)
     : impl_(std::make_unique<Impl>()) {
+  const bool kev = model == StockLlamaModel::kev4b;
   const char *ai_backend = std::getenv("NEXUS_AI_BACKEND");
   const bool is_vulkan = (ai_backend && std::string_view(ai_backend) == "vulkan") ||
                          library_path.find("-vk") != std::string::npos ||
@@ -299,7 +325,7 @@ StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_
     if (!visible || std::string(visible) != primary_gpu_uuid())
       throw std::runtime_error("OPoI CUDA runtime requires CUDA_VISIBLE_DEVICES set only to authorized primary NVIDIA GPU UUID");
   }
-  if (sha256_file(gguf_path) != official_model_sha256)
+  if (sha256_file(gguf_path) != (kev ? kev4b_sha256 : official_model_sha256))
     throw std::runtime_error("OPoI GGUF SHA-256 does not match the configured official model");
   impl_->gguf = std::move(gguf_path);
   static std::once_flag canonical_environment;
@@ -328,10 +354,13 @@ StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_
   impl_->pom_mine_v5 = symbol_optional<Impl::PomMineV5Fn>(impl_->library, "keryx_llama_pom_mine_v5");
   impl_->pom_v5_batch = symbol_optional<Impl::PomV5BatchFn>(impl_->library, "keryx_llama_pom_v5_batch");
   impl_->pom_release_pad = symbol_optional<Impl::PomReleasePadFn>(impl_->library, "keryx_llama_pom_release_pad");
+  if (kev && is_vulkan && !vk_abi)
+    throw std::runtime_error("Kev-4B requires an explicit Vulkan ABI16 runtime");
   impl_->abi = (is_vulkan && vk_abi) ? vk_abi() : abi();
-  if (impl_->abi != 3 && impl_->abi != 6 && impl_->abi != 8 && impl_->abi != 9)
-    throw std::runtime_error("stock libkeryx-llama ABI mismatch (expected 3, 6, 8 or 9)");
-  if (impl_->abi == 6 || impl_->abi == 8 || impl_->abi == 9) {
+  if (kev ? impl_->abi != 16
+          : (impl_->abi != 3 && impl_->abi != 6 && impl_->abi != 8 && impl_->abi != 9))
+    throw std::runtime_error("stock libkeryx-llama ABI does not support the selected model");
+  if (kev || impl_->abi == 6 || impl_->abi == 8 || impl_->abi == 9) {
     auto &api = impl_->trace_api;
     api.configure = symbol<decltype(api.configure)>(impl_->library, "keryx_llama_trace_configure");
     api.leaf_count = symbol<decltype(api.leaf_count)>(impl_->library, "keryx_llama_trace_leaf_count");
@@ -346,7 +375,13 @@ StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_
       api.clear_allocation_error=symbol_optional<decltype(api.clear_allocation_error)>(impl_->library,"cudaGetLastError");
       api.memory_info=symbol_optional<decltype(api.memory_info)>(impl_->library,"cudaMemGetInfo");
     }
-    if (impl_->abi == 9 || is_vulkan) {
+    if (kev) {
+      api.seq_configure = symbol<decltype(api.seq_configure)>(impl_->library, "keryx_llama_seq_configure");
+      api.seq_roots = symbol<decltype(api.seq_roots)>(impl_->library, "keryx_llama_seq_roots");
+      api.seq_replay = symbol<decltype(api.seq_replay)>(impl_->library, "keryx_llama_seq_replay");
+      api.decision_rows = symbol<decltype(api.decision_rows)>(impl_->library, "keryx_llama_decision_rows");
+      api.tokenize = symbol<decltype(api.tokenize)>(impl_->library, "keryx_llama_tokenize");
+    } else if (impl_->abi == 9 || is_vulkan) {
       api.seq_configure = symbol_optional<decltype(api.seq_configure)>(impl_->library,"keryx_llama_seq_configure");
       api.seq_roots = symbol_optional<decltype(api.seq_roots)>(impl_->library,"keryx_llama_seq_roots");
       api.seq_replay = symbol_optional<decltype(api.seq_replay)>(impl_->library,"keryx_llama_seq_replay");
@@ -355,7 +390,7 @@ StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_
         impl_->abi = 9;
       }
     }
-    if (impl_->abi == 8 || impl_->abi == 9) {
+    if (kev || impl_->abi == 8 || impl_->abi == 9) {
       api.trace_tokens = symbol<decltype(api.trace_tokens)>(impl_->library,"keryx_llama_trace_tokens");
       api.replay_multi = symbol<decltype(api.replay_multi)>(impl_->library,"keryx_llama_replay_multi");
       api.context_acquire = symbol<decltype(api.context_acquire)>(impl_->library,"keryx_llama_context_acquire");
@@ -373,16 +408,18 @@ StockLlamaRuntime::StockLlamaRuntime(std::string library_path, std::string gguf_
       configured_context = std::clamp(static_cast<int>(parsed), 1, 131072);
   }
   std::string last_message;
-  for (const int context : qwen35_context_candidates(configured_context)) {
+  const auto candidates = kev
+      ? std::vector<int>{configured_context < 0 ? 32768 : std::min(configured_context, 32768)}
+      : qwen35_context_candidates(configured_context);
+  for (const int context : candidates) {
     if ((impl_->abi == 6 || impl_->abi == 8 || impl_->abi == 9) && context > 32768)
       throw std::runtime_error("ABI6 context exceeds bounded capture adapter limit");
     impl_->model = load(impl_->gguf.c_str(), 0, context);
     if (impl_->model) {
       impl_->context_capacity=context>0?static_cast<std::uint32_t>(context):4096U;
-      if (impl_->abi == 6 || impl_->abi == 8 || impl_->abi == 9)
+      if (kev || impl_->abi == 6 || impl_->abi == 8 || impl_->abi == 9)
         impl_->trace = std::make_unique<detail::TraceCapture>(impl_->trace_api, impl_->model,
-            context > 0 ? static_cast<std::uint32_t>(context) : 4096U,
-            context > 8192 ? 8192U : 0U);
+            impl_->context_capacity, kev ? impl_->context_capacity : 0);
       break;
     }
     last_message = native_error(impl_->last_error);
@@ -443,6 +480,8 @@ std::string StockLlamaRuntime::answer(const Challenge &challenge) {
 std::string StockLlamaRuntime::infer(std::string_view prompt, std::uint32_t max_tokens) {
   if (!impl_ || !impl_->model || !impl_->generate) throw std::logic_error("inference runtime is not loaded");
   const std::lock_guard lock(impl_->mutex);
+  if (impl_->abi == 16)
+    throw std::invalid_argument("Kev-4B requires a traced decision prompt");
   std::string sanitized(prompt);
   if(!impl_->generate_n&&prompt.find('\0')!=std::string_view::npos)
     throw std::invalid_argument("NUL prompt requires a length-aware inference runtime");
@@ -479,14 +518,14 @@ std::string StockLlamaRuntime::infer(std::string_view prompt, std::uint32_t max_
 
 std::uint32_t StockLlamaRuntime::configure_sequence(std::span<const SequenceLayer> layers,
     std::uint32_t n_attn,std::uint32_t n_recur,std::uint32_t heads,std::uint32_t interval,std::uint32_t minimum_positions) {
-  if(!impl_ || !impl_->trace || impl_->abi!=9)throw std::runtime_error("Sequence trace requires ABI9");
+  if(!impl_ || !impl_->trace || (impl_->abi!=9 && impl_->abi!=16))throw std::runtime_error("Sequence trace requires ABI9");
   const std::lock_guard lock(impl_->mutex);
   if (!layers.empty()) impl_->scratch_active = true;
   return impl_->trace->configure_sequence(layers,n_attn,n_recur,heads,interval,minimum_positions);
 }
 std::vector<SequenceCapture> StockLlamaRuntime::replay_sequence(const TracedGeneration &capture,
     std::span<const SequenceSpan> spans,std::uint32_t max_chunks) {
-  if(!impl_ || !impl_->trace || impl_->abi!=9)throw std::runtime_error("Sequence replay requires ABI9");
+  if(!impl_ || !impl_->trace || (impl_->abi!=9 && impl_->abi!=16))throw std::runtime_error("Sequence replay requires ABI9");
   const std::lock_guard lock(impl_->mutex);
   impl_->scratch_active = true;
   return impl_->trace->replay_sequence(capture,spans,max_chunks);
@@ -494,11 +533,11 @@ std::vector<SequenceCapture> StockLlamaRuntime::replay_sequence(const TracedGene
 int StockLlamaRuntime::abi_version() const noexcept { return impl_ ? impl_->abi : 0; }
 
 void StockLlamaRuntime::use_task_context() {
-  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9))
+  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9 && impl_->abi!=16))
     throw std::runtime_error("Task context requires stock llama ABI8/9");
   const std::lock_guard lock(impl_->mutex);
   if (impl_->scratch_active) {
-    if (impl_->abi == 9) {
+    if (impl_->abi == 9 || impl_->abi == 16) {
       (void)impl_->trace->configure_sequence({}, 0, 0, 0, 0);
     }
     if (impl_->q8s_release) {
@@ -521,6 +560,7 @@ std::uint32_t StockLlamaRuntime::configure_trace(std::span<const std::uint8_t> m
   if (!impl_ || !impl_->trace) throw std::runtime_error("Trace capture requires stock llama ABI6");
   const std::lock_guard lock(impl_->mutex);
   impl_->scratch_active = true;
+  impl_->kev_configured = false;
   return impl_->trace->configure(manifest, positions, expected_leaves);
 }
 TracedGeneration StockLlamaRuntime::infer_traced(std::string_view prompt, const TracePrefix *prefix,
@@ -528,6 +568,8 @@ TracedGeneration StockLlamaRuntime::infer_traced(std::string_view prompt, const 
   if (!impl_ || !impl_->trace) throw std::runtime_error("Traced inference requires stock llama ABI6");
   const std::lock_guard lock(impl_->mutex);
   impl_->scratch_active = true;
+  if (impl_->abi == 16)
+    throw std::invalid_argument("Kev-4B requires a traced decision prompt");
   return impl_->trace->generate(prompt, prefix, max_tokens, min_prompt, answer_bytes_per_position);
 }
 std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> StockLlamaRuntime::replay_trace(
@@ -539,14 +581,78 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> StockLlamaRuntim
 }
 
 TracedGeneration StockLlamaRuntime::trace_tokens(std::span<const std::int32_t> tokens) {
-  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9))throw std::runtime_error("Token trace requires stock llama ABI8/9");
+  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9 && impl_->abi!=16))throw std::runtime_error("Token trace requires stock llama ABI8/9");
   const std::lock_guard lock(impl_->mutex);
   impl_->scratch_active = true;
   return impl_->trace->trace_tokens(tokens);
 }
+KevDecisionTrace StockLlamaRuntime::trace_kev(
+    std::span<const std::int32_t> tokens, std::size_t options) {
+  if (!impl_ || !impl_->trace || impl_->abi != 16)
+    throw std::runtime_error("Kev-4B decision tracing requires ABI16");
+  const std::lock_guard lock(impl_->mutex);
+  impl_->scratch_active = true;
+  return impl_->canonical_kev(impl_->trace->trace_kev(tokens, options));
+}
+
+void StockLlamaRuntime::configure_kev(
+    std::span<const std::uint8_t> manifest,
+    std::span<const std::uint8_t> manifest_plan,
+    std::uint32_t positions) {
+  if (!impl_ || !impl_->trace || impl_->abi != 16)
+    throw std::runtime_error("Kev-4B configuration requires ABI16");
+  const auto require_digest = [](std::span<const std::uint8_t> bytes, std::string_view expected) {
+    std::array<unsigned char, 32> digest{};
+    unsigned size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1
+        || size != digest.size())
+      throw std::runtime_error("Cannot hash Kev-4B configuration");
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(expected.size());
+    for (const auto byte : digest) {
+      actual.push_back(hex[byte >> 4]);
+      actual.push_back(hex[byte & 15]);
+    }
+    if (actual != expected)
+      throw std::invalid_argument("Kev-4B configuration differs from H18 Tier 0");
+  };
+  if (manifest.size() > (1U << 20) || manifest_plan.size() != 800)
+    throw std::invalid_argument("Invalid Kev-4B manifest dimensions");
+  // Official miner v0.6.3 attention manifest and its node-verified NXKM layout.
+  require_digest(manifest, "58543491e9d49527cb04c4069c605633df3f5108524210df53d5b1ab7daabb46");
+  require_digest(manifest_plan, "a8aea152621530e390fefeee4a379be31b76fba2d8082f74064621cab250a4aa");
+  const auto word = [&](std::size_t index) {
+    std::uint32_t value = 0;
+    for (unsigned byte = 0; byte < 4; ++byte)
+      value |= static_cast<std::uint32_t>(manifest_plan[index * 4 + byte]) << (8 * byte);
+    return value;
+  };
+  std::array<SequenceLayer, 32> layers{};
+  for (std::size_t layer = 0; layer < layers.size(); ++layer)
+    for (std::size_t field = 0; field < layers[layer].size(); ++field)
+      layers[layer][field] = word(6 + layer * 5 + field);
+  const std::lock_guard lock(impl_->mutex);
+  impl_->scratch_active = true;
+  impl_->kev_configured = false;
+  impl_->trace->configure(manifest, positions, word(1));
+  impl_->trace->configure_sequence(layers, word(2), word(3), word(4), word(5));
+  for (std::size_t i = 0; i < impl_->kev_empty_slots.size(); ++i)
+    impl_->kev_empty_slots[i] = word(6 + layers.size() * 5 + 1 + i);
+  impl_->kev_configured = true;
+}
+
+KevDecisionTrace StockLlamaRuntime::trace_kev_plan(std::span<const std::uint8_t> plan) {
+  if (!impl_ || !impl_->trace || impl_->abi != 16)
+    throw std::runtime_error("Kev-4B decision tracing requires ABI16");
+  const std::lock_guard lock(impl_->mutex);
+  impl_->scratch_active = true;
+  return impl_->canonical_kev(impl_->trace->trace_kev_plan(plan));
+}
+
 std::vector<std::vector<std::uint8_t>> StockLlamaRuntime::replay_trace_multi(const TracedGeneration &capture,
     std::span<const std::pair<std::uint32_t,std::uint32_t>> caps,std::uint32_t slot) {
-  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9))throw std::runtime_error("Multi replay requires stock llama ABI8/9");
+  if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9 && impl_->abi!=16))throw std::runtime_error("Multi replay requires stock llama ABI8/9");
   const std::lock_guard lock(impl_->mutex);
   impl_->scratch_active = true;
   return impl_->trace->replay_multi(capture,caps,slot);
@@ -596,6 +702,10 @@ std::int64_t StockLlamaRuntime::pom_mine_v5(const std::uint64_t p[4], const std:
   return impl_->pom_mine_v5(impl_->model, p, s, t, timestamp, start_nonce, batch, pad_seed, pad_tiles);
 }
 
+bool StockLlamaRuntime::supports_pad_release() const noexcept {
+  return impl_ && impl_->model && impl_->pom_release_pad;
+}
+
 void StockLlamaRuntime::pom_release_pad() {
   if (!impl_ || !impl_->model || !impl_->pom_release_pad) return;
   const std::lock_guard lock(impl_->mutex);
@@ -605,7 +715,7 @@ void StockLlamaRuntime::pom_release_pad() {
 std::pair<std::string,std::string> official_qwen35_trace_prompt(std::string_view user){
   const std::string clean(user);
   if(clean.empty()) throw std::invalid_argument("Invalid trace prompt");
-  return {"<|im_start|>system\nRequest id:","\n"+std::string(stock_system_prompt)+"<|im_end|>\n<|im_start|>user\n"+clean+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"};
+  return {"<|im_start|>system\nRequest id:","\n"+std::string(stock_system_prompt)+std::string(system_content_rules)+"<|im_end|>\n<|im_start|>user\n"+clean+"<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"};
 }
 }
 

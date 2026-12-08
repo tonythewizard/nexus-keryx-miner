@@ -241,8 +241,8 @@ fn unfinished(pieces: &[Piece]) -> bool {
     };
     opening::SignedPayload::split(&last.payload)
         .and_then(|p| opening::inner_body(p.body))
-        .and_then(|b| opening::AttnOpening::decode(&b))
-        .is_none_or(|o| !o.partials.is_empty())
+        .and_then(|b| opening::attn_phase(&b))
+        .is_none_or(|(_, partials)| !partials.is_empty())
 }
 fn id(bytes: &[u8], subnet: u8) -> Hash {
     let mut b = Vec::new();
@@ -265,7 +265,8 @@ fn id(bytes: &[u8], subnet: u8) -> Hash {
 pub fn audit_txid(bytes: &[u8]) -> Hash {
     id(bytes, 6)
 }
-fn signing(secret: &Hash, body: &[u8]) -> Result<Vec<u8>, String> {
+
+pub(crate) fn signing(secret: &Hash, body: &[u8]) -> Result<Vec<u8>, String> {
     let digest = p::opening_signature_message(body);
     let key = secp256k1::SecretKey::from_slice(secret).map_err(|_| "invalid signer")?;
     let secp = secp256k1::Secp256k1::new();
@@ -1100,8 +1101,11 @@ impl Service {
             let signed =
                 opening::SignedPayload::split(&last.payload).ok_or("stored signature shape")?;
             let body = opening::inner_body(signed.body).ok_or("stored seeded body")?;
-            let op = opening::AttnOpening::decode(&body).ok_or("stored attention body")?;
-            if op.partials.is_empty() {
+            let (body_path, partials) = opening::attn_phase(&body).ok_or("stored attention body")?;
+            if body_path != last.path {
+                return Err("stored attention path mismatch".into());
+            }
+            if partials.is_empty() {
                 continue;
             }
             let Some((h, daa)) = last.accepted else {
@@ -1117,7 +1121,7 @@ impl Service {
             )
             .ok_or("attention draw")?;
             let parts =
-                attn_blocks::decode_partials(&op.partials, d.dv).ok_or("stored partials")?;
+                attn_blocks::decode_partials(&partials, d.dv).ok_or("stored partials")?;
             let weights = attn_blocks::child_weights(&parts).ok_or("stored partial weights")?;
             let local_child=p::draw_attention_child(&child, id, last.path.len() as u8, &weights)
                 .ok_or("child draw")?;
@@ -1141,7 +1145,7 @@ impl Service {
             if self.node_supported && deadline <= now && self.node_awaits.get(id) != Some(&true) {
                 continue;
             }
-            tasks.push((deadline, *id, seed, path, Some(op.partials), Some(child)));
+            tasks.push((deadline, *id, seed, path, Some(partials), Some(child)));
         }
         tasks.sort_by_key(|t| (t.0 <= now && self.node_awaits.get(&t.1)!=Some(&true), t.0, t.1));
         if let Some(next) = next_work {
@@ -1823,14 +1827,14 @@ fn verify_pieces(
                     let signed =
                         opening::SignedPayload::split(&prior.payload).ok_or("parent signature")?;
                     let b = opening::inner_body(signed.body).ok_or("parent body")?;
-                    let op = opening::AttnOpening::decode(&b).ok_or("parent phase")?;
+                    let (_, partials) = opening::attn_phase(&b).ok_or("parent phase")?;
                     let d = seq::draw_attn(
                         &m,
                         &capture.trace.record,
                         &p::trace_seed(&seed, &state.response),
                     )
                     .ok_or("attention draw")?;
-                    Some(attn_blocks::partials_root(&op.partials, d.dv).ok_or("parent partials")?)
+                    Some(attn_blocks::partials_root(&partials, d.dv).ok_or("parent partials")?)
                 };
                 crate::verified_inference::verify_seeded_attention_phase(
                     &piece.payload,

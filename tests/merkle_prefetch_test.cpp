@@ -1,4 +1,5 @@
 #include "keryx/nexus/gguf_reader.hpp"
+#include "keryx/nexus/walk_model_snapshot.hpp"
 #include <fstream>
 #include <iostream>
 #include <filesystem>
@@ -69,6 +70,21 @@ int main(int argc,char**argv){try{
  bool rejected=false;try{candidate.prefetch_tile_path(chunks/32);}catch(const std::out_of_range&){rejected=true;}if(!rejected)throw std::runtime_error("out-of-range prefetch accepted");
  auto corrupt=d/"corrupt.tree";std::filesystem::copy_file(tree,corrupt,std::filesystem::copy_options::overwrite_existing);{std::fstream f(corrupt,std::ios::binary|std::ios::in|std::ios::out);f.seekg(-1,std::ios::end);const auto last=f.get();f.seekp(-1,std::ios::end);f.put(char(last^1));}
  rejected=false;try{model::SparseMerkleIndex bad(g,corrupt,true);}catch(const std::runtime_error&){rejected=true;}if(!rejected)throw std::runtime_error("corrupt upper root accepted");
+ // The resident slot can drop its CPU owners while an earlier walk is
+ // assembling a proof. The walk still reads through the original descriptors.
+ auto resident_weights = std::make_shared<model::ReadOnlyGguf>(gfile);
+ auto resident_tree = std::make_shared<model::SparseMerkleIndex>(*resident_weights, tree);
+ constexpr auto retired_daa = consensus::h18_activation_daa - 1;
+ const WalkModelSnapshot walk{{}, nodes[0], chunks, 0,
+     consensus::official_v5_pad(0, {}, nodes[0], retired_daa),
+     retired_daa, 1, resident_weights, resident_tree};
+ resident_tree.reset();
+ resident_weights.reset();
+ if (walk.weights->read_tile(0) != g.read_tile(0) ||
+     walk.tree->tile_path(0) != old.tile_path(0))
+   throw std::runtime_error("retired walk lost its original proof inputs");
+ if (walk.matches(consensus::h18_activation_daa, 0, 2))
+   throw std::runtime_error("retired snapshot accepted for the new model generation");
  std::cout<<"MERKLE_PREFETCH=PASS paths="<<chunks/32<<" byte_identical=true odd_upper_nodes=true bounds=true corrupt_root_rejected=true no_cuda=true\n";
  return 0;
 }catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

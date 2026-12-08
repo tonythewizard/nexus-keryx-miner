@@ -599,7 +599,8 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
             } else {
               const auto queued = live_queue->publish(fields);
               duplicate = queued == LiveJobQueue::PublishResult::Duplicate;
-              const auto generation = live_queue->current_generation().value_or(0);
+              const auto generation = queued == LiveJobQueue::PublishResult::RetiredEra
+                  ? 0 : live_queue->current_generation().value_or(0);
               job = TemplateJob{generation, std::move(fields), JobLease{}};
             }
           } else {

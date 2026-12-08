@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keryx/nexus/pipeline.hpp"
+#include "keryx/nexus/consensus/pom_v4.hpp"
 
 #include <condition_variable>
 #include <cstdint>
@@ -19,7 +19,7 @@ namespace keryx::nexus {
 // publishes a candidate or proof.
 class LiveJobQueue final {
 public:
-  enum class PublishResult { Published, Duplicate };
+  enum class PublishResult { Published, Duplicate, RetiredEra };
 
   PublishResult publish(TemplateFields fields);
   // A template notification requests a refresh but does not itself prove that
@@ -47,6 +47,7 @@ public:
 
 private:
   mutable std::mutex mutex_;
+  consensus::MainnetModelEraAdmission model_era_;
   std::condition_variable ready_;
   std::optional<TemplateJob> pending_;
   std::optional<TemplateJob> current_job_;

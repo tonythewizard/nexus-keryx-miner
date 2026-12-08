@@ -1,5 +1,6 @@
 #include "keryx/nexus/platform/io.hpp"
 #include "keryx/nexus/ai_service.hpp"
+#include "keryx/nexus/consensus/pom_v4.hpp"
 
 #include "rpc.pb.h"
 #include <blake2.h>
@@ -254,7 +255,10 @@ std::optional<Request> parse_request(const protowire::RpcTransaction &tx,
   r.prompt_or_private_envelope.assign(payload->begin() + static_cast<std::ptrdiff_t>(request_header_bytes), payload->end());
   r.is_private = r.prompt_or_private_envelope.size() >= private_magic.size() &&
       std::equal(private_magic.begin(), private_magic.end(), r.prompt_or_private_envelope.begin());
-  if (r.max_tokens == 0 || r.max_tokens > 4096 || r.priority_fee < min_priority_fee)
+  r.is_decision = network == "mainnet" && containing_daa >= consensus::h18_activation_daa &&
+      (r.model_id == kev_4b_model_id || r.model_id == glide_9b_model_id);
+  if ((r.is_decision ? r.max_tokens != 0 : r.max_tokens == 0 || r.max_tokens > 4096) ||
+      r.priority_fee < min_priority_fee)
     return fail("AiRequest parameters violate stock payload bounds");
   if (r.is_private && !private_envelope_valid(r.prompt_or_private_envelope))
     return fail("private envelope malformed");
@@ -311,7 +315,9 @@ std::size_t sibling_request_rank(const std::array<std::uint8_t,32> &request,
 Assignment classify_assignment(const Request &request, std::string_view own_identity,
                                std::string_view own_key, std::uint32_t expected_tier,
                                const std::vector<ServiceProvider> &providers) {
-  if (request.stable_id.size() != 64 || request.max_tokens == 0) return Assignment::Invalid;
+  if (request.stable_id.size() != 64 ||
+      (request.is_decision ? request.max_tokens != 0 || !request.is_private : request.max_tokens == 0))
+    return Assignment::Invalid;
   if (own_identity.size() != 64 || own_key.size() != 64) return Assignment::NotAssigned;
   const auto id_equal = [](std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;

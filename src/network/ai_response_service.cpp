@@ -1,17 +1,24 @@
+#include "keryx/nexus/replay_boundary.hpp"
+#include "keryx/nexus/h15_bridge.h"
 #include "keryx/nexus/protocol_rules.hpp"
 #include "keryx/nexus/platform/io.hpp"
 #include "keryx/nexus/ai_response_service.hpp"
+#include "keryx/nexus/trace_capture.hpp"
+#include "keryx/nexus/gguf_reader.hpp"
+#include "keryx/nexus/opoi.hpp"
+#include "keryx/nexus/rust_proof_verifier.hpp"
+#include "keryx/nexus/submission_ledger.hpp"
 #include <chrono>
 #include <utility>
 
 #include "messages.grpc.pb.h"
 
 #include <curl/curl.h>
-#include <blake2.h>
 #include <openssl/sha.h>
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <bit>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -38,6 +45,22 @@ int nexus_ai_build_signed_response(const std::uint8_t *, const std::uint8_t *, c
                                    const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t *);
 int nexus_ai_build_signed_native_response(const std::uint8_t*,const std::uint8_t*,const std::uint8_t*,std::uint64_t,
  const std::uint8_t*,std::size_t,const std::uint8_t*,std::size_t,std::uint8_t*,std::size_t*,const std::uint8_t*,std::size_t,std::uint32_t);
+int nexus_ai_commit_kev_trace(std::uint32_t, const std::uint8_t *, std::size_t,
+                             const std::uint8_t *, std::size_t, const std::uint8_t *,
+                             std::size_t, std::uint8_t *);
+int nexus_ai_kev_replay_record(const std::uint8_t *, std::size_t, const std::uint8_t *,
+                              const std::uint8_t *, std::size_t, std::uint8_t *, NexusH15Buffer *);
+int nexus_ai_audit_draw_seed(const std::uint8_t *, const std::uint8_t *, std::uint8_t *);
+int nexus_ai_sign_kev_piece(
+    const std::uint8_t *, const std::uint8_t *, const std::uint8_t *, const std::uint8_t *,
+    const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t *, std::uint8_t);
+int nexus_ai_sign_kev_opening(
+    const std::uint8_t *, const std::uint8_t *, const std::uint8_t *, const std::uint8_t *,
+    const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t *);
+int nexus_ai_kev_replay_roots(std::uint32_t, const std::uint8_t *, std::size_t,
+                             const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t);
+int nexus_ai_wrap_kev_answer(const std::uint8_t *, std::size_t, const std::uint8_t *,
+                             std::size_t, std::uint8_t *, std::size_t *);
 int nexus_ai_verify_response_v2(const std::uint8_t *, std::size_t, const std::uint8_t *,
                              const std::uint8_t *, const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t *);
 int nexus_ai_verify_built_response(const std::uint8_t *, std::size_t, const std::uint8_t *,
@@ -135,24 +158,9 @@ void append_le(std::string &out, std::uint64_t n, unsigned width) {
 }
 
 std::string official_txid(const protowire::RpcTransaction &tx) {
-  std::string raw;
-  append_le(raw, tx.version(), 2);
-  append_le(raw, 0, 8); // input count; AiResponse has no inputs
-  append_le(raw, 0, 8); // output count; AiResponse has no outputs
-  append_le(raw, tx.locktime(), 8);
-  const auto subnetwork = decode_hex(tx.subnetworkid());
-  const auto payload = decode_hex(tx.payload());
-  if (!subnetwork || subnetwork->size() != 20 || !payload)
-    throw std::runtime_error("AiResponse transaction encoding invalid before txid calculation");
-  raw.append(reinterpret_cast<const char *>(subnetwork->data()), subnetwork->size());
-  append_le(raw, tx.gas(), 8);
-  append_le(raw, payload->size(), 8);
-  raw.append(reinterpret_cast<const char *>(payload->data()), payload->size());
-  std::array<std::uint8_t, 32> digest{};
-  constexpr std::string_view key = "TransactionID";
-  if (blake2b(digest.data(), raw.data(), key.data(), digest.size(), raw.size(), key.size()) != 0)
-    throw std::runtime_error("AiResponse TransactionID hashing failed");
-  return encode_hex(digest);
+  const auto id = consensus_transaction_id(tx);
+  if (!id) throw std::runtime_error("AiResponse transaction ID calculation failed");
+  return encode_hex(*id);
 }
 
 std::string prompt_from_private(std::span<const std::uint8_t> input) {
@@ -746,30 +754,713 @@ auto measured_phase(const AiResponseEffects &effects, std::string_view phase, F 
   } timer{effects, phase};
   return std::forward<F>(operation)();
 }
+
+std::array<std::uint8_t, 73> commit_kev_decision(const opoi::KevDecisionTrace &capture) {
+  const auto &prompt = capture.prompt;
+  if (!prompt.sequence_roots || prompt.tokens.size() != prompt.prompt_positions)
+    throw std::invalid_argument("Incomplete Kev-4B decision capture");
+  const auto &sequence = *prompt.sequence_roots;
+  std::array<std::uint8_t, 73> commitment{};
+  if (nexus_ai_commit_kev_trace(
+          prompt.prompt_positions,
+          reinterpret_cast<const std::uint8_t *>(prompt.leaves.data()), prompt.leaves.size() * 32,
+          reinterpret_cast<const std::uint8_t *>(sequence.data()), sequence.size() * 32,
+          capture.answer.data(), capture.answer.size(), commitment.data()) != 0)
+    throw std::runtime_error("Cannot commit the Kev-4B trace");
+  return commitment;
+}
+std::u8string kev_replay_directory(std::filesystem::path journal) {
+  journal += ".kev-replay";
+  return journal.u8string();
+}
+
+void persist_kev_replay(const std::filesystem::path &journal, std::string_view txid,
+                        const Request &request, std::span<const std::uint8_t> payload,
+                        std::uint64_t daa, std::uint64_t expiry,
+                        const opoi::KevDecisionTrace &capture) {
+  const auto &prompt = capture.prompt;
+  const auto count = prompt.prompt_positions;
+  if (prompt.ubatch.size() != count ||
+      std::any_of(prompt.ubatch.begin(), prompt.ubatch.end(), [](auto n) { return n == 0; }) ||
+      std::any_of(prompt.tokens.begin(), prompt.tokens.end(), [](auto token) { return token < 0; }) ||
+      capture.head_rows.size() != capture.positions.size() ||
+      capture.positions.size() != static_cast<std::size_t>(capture.answer.at(4)) + 1 ||
+      capture.positions.back() != count - 1)
+    throw std::invalid_argument("Incomplete Kev-4B replay capture");
+  for (std::size_t i = 0; i + 1 < capture.positions.size(); ++i) {
+    std::uint32_t marker = 0;
+    for (unsigned byte = 0; byte < 4; ++byte)
+      marker |= std::uint32_t(capture.answer[5 + i * 4 + byte]) << (8 * byte);
+    if (marker != capture.positions[i]) throw std::invalid_argument("Invalid Kev-4B marker row");
+  }
+
+  std::string record{"NXKR"};
+  record.append(txid);
+  append_le(record, daa, 8);
+  append_le(record, expiry, 8);
+  append_le(record, count, 4);
+  append_le(record, payload.size(), 4);
+  append_le(record, capture.answer.size(), 4);
+  record.append(reinterpret_cast<const char *>(payload.data()), payload.size());
+  record.append(reinterpret_cast<const char *>(capture.answer.data()), capture.answer.size());
+  for (const auto token : prompt.tokens) append_le(record, static_cast<std::uint32_t>(token), 4);
+  for (const auto size : prompt.ubatch) append_le(record, size, 4);
+  for (const auto &leaf : prompt.leaves)
+    record.append(reinterpret_cast<const char *>(leaf.data()), leaf.size());
+  for (const auto &root : *prompt.sequence_roots)
+    record.append(reinterpret_cast<const char *>(root.data()), root.size());
+  for (const auto &row : capture.head_rows)
+    for (const auto value : row) append_le(record, std::bit_cast<std::uint32_t>(value), 4);
+
+  const auto dir = kev_replay_directory(journal);
+  if (nexus_ai_kev_replay_record(reinterpret_cast<const std::uint8_t *>(dir.data()), dir.size(),
+                                request.request_hash.data(),
+                                reinterpret_cast<const std::uint8_t *>(record.data()),
+                                record.size(), nullptr, nullptr) != 0)
+    throw std::runtime_error("Cannot save the Kev-4B replay record");
+}
+
 } // namespace
+
+namespace {
+using KevHash = consensus::Hash;
+using KevWeightRange = std::pair<std::uint64_t, std::uint64_t>;
+constexpr std::size_t kev_position_leaves = 563;
+constexpr std::size_t kev_sequence_leaves = 2304;
+
+template<class Bytes>
+void append_kev_bytes(std::string &out, const Bytes &bytes) {
+  out.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+void append_kev_hashes(std::string &out, std::span<const KevHash> hashes) {
+  out.append(reinterpret_cast<const char *>(hashes.data()), hashes.size_bytes());
+}
+std::span<const std::uint8_t> kev_bytes_of(const std::string &wire) {
+  return {reinterpret_cast<const std::uint8_t *>(wire.data()), wire.size()};
+}
+
+void append_kev_weight_witness(std::string &witness, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const KevWeightRange> weights) {
+  using Hash = KevHash;
+  const auto chunk_path = [&](std::uint64_t index) {
+    const auto tile = gguf.read_tile(index / 32);
+    std::array<Hash, 32> nodes{};
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+      nodes[i] = consensus::blake3_hash(std::span(tile).subspan(i * 32, 32));
+    std::vector<Hash> result;
+    auto leaf = static_cast<std::size_t>(index % 32);
+    for (auto width = nodes.size(); width > 1; width /= 2) {
+      result.push_back(nodes[leaf ^ 1U]);
+      for (std::size_t i = 0; i < width / 2; ++i)
+        nodes[i] = consensus::hash_pair(nodes[i * 2], nodes[i * 2 + 1]);
+      leaf /= 2;
+    }
+    const auto upper = merkle.tile_path(index / 32);
+    result.insert(result.end(), upper.begin(), upper.end());
+    return result;
+  };
+  append_le(witness, weights.size(), 4);
+  for (const auto &[first, last] : weights) {
+    append_le(witness, first, 8);
+    append_le(witness, (last - first + 1) * 32, 4);
+    for (auto tile = first / 32; tile <= last / 32; ++tile) {
+      const auto bytes = gguf.read_tile(tile);
+      const auto lo = std::max(first, tile * 32);
+      const auto hi = std::min(last + 1, (tile + 1) * 32);
+      append_kev_bytes(witness, std::span(bytes).subspan((lo - tile * 32) * 32, (hi - lo) * 32));
+    }
+    const auto first_path = chunk_path(first);
+    const auto last_path = first == last ? first_path : chunk_path(last);
+    std::vector<Hash> proof;
+    auto lo = first, hi = last, nodes = gguf.chunk_count();
+    for (std::size_t level = 0; nodes > 1; ++level) {
+      if (lo % 2 == 1) proof.push_back(first_path.at(level));
+      if (hi % 2 == 0 && hi + 1 < nodes) proof.push_back(last_path.at(level));
+      lo /= 2;
+      hi /= 2;
+      nodes = (nodes + 1) / 2;
+    }
+    append_le(witness, proof.size(), 4);
+    append_kev_hashes(witness, proof);
+  }
+}
+
+std::vector<KevHash> kev_audit_roots(const opoi::TracedGeneration &trace,
+                                     const H18DecisionAuditContext &context) {
+  const auto count = trace.prompt_positions;
+  if (count < 2 || count > 32768 || trace.tokens.size() != count || trace.ubatch.size() != count ||
+      trace.leaves.size() != count * kev_position_leaves || !trace.sequence_roots ||
+      trace.sequence_roots->size() != kev_sequence_leaves ||
+      context.commitment.trace.prompt_positions != count || context.commitment.trace.total_positions != count)
+    throw std::invalid_argument("Incomplete Kev-4B audit capture");
+  std::vector<KevHash> roots(count + 2);
+  if (nexus_ai_kev_replay_roots(count, reinterpret_cast<const std::uint8_t *>(trace.leaves.data()),
+      trace.leaves.size() * sizeof(KevHash), reinterpret_cast<const std::uint8_t *>(trace.sequence_roots->data()),
+      trace.sequence_roots->size() * sizeof(KevHash), reinterpret_cast<std::uint8_t *>(roots.data()),
+      roots.size() * sizeof(KevHash)) != 0 || roots.back() != context.commitment.trace.root)
+    throw std::runtime_error("Kev-4B audit capture has a different trace root");
+  return roots;
+}
+
+std::string kev_audit_duty(const H18DecisionAuditContext &context, std::uint32_t count) {
+  std::string duty;
+  append_le(duty, context.accepted_daa, 8);
+  append_kev_bytes(duty, context.response_id);
+  append_kev_bytes(duty, context.draw_seed);
+  append_kev_bytes(duty, context.commitment.trace.root);
+  append_le(duty, count, 4);
+  return duty;
+}
+} // namespace
+
+std::vector<std::uint8_t> build_h18_kev_residual(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context) {
+  const auto &trace = capture.prompt;
+  const auto count = trace.prompt_positions;
+  const auto roots = kev_audit_roots(trace, context);
+  const auto duty = kev_audit_duty(context, count);
+  std::string request = "NXRP" + duty;
+  append_le(request, count, 4);
+  for (const auto token : trace.tokens) {
+    if (token < 0) throw std::runtime_error("Invalid Kev-4B replay token");
+    append_le(request, static_cast<std::uint32_t>(token), 4);
+  }
+  const auto plan = oracle.kev_residual(manifest, kev_bytes_of(request), false);
+  if (plan.size() < 12 || std::string_view(reinterpret_cast<const char *>(plan.data()), 4) != "NXRC")
+    throw std::runtime_error("Invalid Kev-4B residual plan");
+  std::size_t offset = 4;
+  const auto word = [&](unsigned width) {
+    if (width > plan.size() - offset) throw std::runtime_error("Truncated residual plan");
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= std::uint64_t(plan[offset++]) << (8 * i);
+    return value;
+  };
+  const auto position = static_cast<std::uint32_t>(word(4));
+  const auto leaf_count = word(4);
+  if (position >= count || leaf_count < 3 || leaf_count > 4)
+    throw std::runtime_error("Invalid Kev-4B residual capture dimensions");
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> points;
+  for (std::size_t i = 0; i < leaf_count; ++i) {
+    const auto leaf = word(4);
+    if (leaf >= kev_position_leaves) throw std::runtime_error("Invalid Kev-4B residual leaf");
+    points.emplace_back(position, static_cast<std::uint32_t>(leaf));
+  }
+  const auto ranges = word(4);
+  if (ranges == 0 || ranges > 4) throw std::runtime_error("Invalid residual weight count");
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> weights;
+  for (std::size_t i = 0; i < ranges; ++i) {
+    const auto first = word(8);
+    const auto last = word(8);
+    if (first > last || last >= gguf.chunk_count() || last - first >= 4096)
+      throw std::runtime_error("Invalid residual weight range");
+    weights.emplace_back(first, last);
+  }
+  if (offset != plan.size()) throw std::runtime_error("Trailing residual plan data");
+
+  const auto rows = runtime.replay_trace_multi(trace, points, 64U << 10);
+  std::string witness = "NXRB" + duty;
+  append_le(witness, static_cast<std::uint32_t>(trace.tokens[position]), 4);
+  append_le(witness, trace.ubatch[position], 4);
+  append_kev_bytes(witness, roots[count]);
+  append_le(witness, count, 4);
+  append_kev_hashes(witness, std::span(roots).first(count));
+  append_le(witness, kev_position_leaves, 4);
+  append_kev_hashes(witness, std::span(trace.leaves).subspan(position * kev_position_leaves, kev_position_leaves));
+  append_le(witness, rows.size(), 4);
+  for (const auto &row : rows) {
+    append_le(witness, row.size(), 4);
+    append_kev_bytes(witness, row);
+  }
+
+  append_kev_weight_witness(witness, gguf, merkle, weights);
+  return oracle.kev_residual(manifest, kev_bytes_of(witness), true);
+}
+
+namespace {
+std::vector<std::uint8_t> build_kev_sequence_audit(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context,
+    const H18AttentionPhase *attention) {
+  const auto &trace = capture.prompt;
+  const auto count = trace.prompt_positions;
+  const auto roots = kev_audit_roots(trace, context);
+  auto duty = kev_audit_duty(context, count);
+  if (attention) {
+    if (attention->path.size() > 16 || attention->parent_partials.size() > (112U << 10))
+      throw std::invalid_argument("Invalid Kev-4B attention phase");
+    append_le(duty, attention->path.size(), 4);
+    for (const auto child : attention->path) append_le(duty, child, 8);
+  }
+  const auto exchange = [&](std::string_view magic, const std::string &body, bool build) {
+    const auto frame = std::string(magic) + body;
+    return attention ? oracle.kev_attention(manifest, kev_bytes_of(frame), build)
+                     : oracle.kev_recurrent(manifest, kev_bytes_of(frame), build);
+  };
+  const auto plan = exchange(attention ? "NXAP" : "NXQP", duty, false);
+  if (plan.size() < 12 ||
+      std::string_view(reinterpret_cast<const char *>(plan.data()), 4) != (attention ? "NXAC" : "NXQC"))
+    throw std::runtime_error("Invalid Kev-4B recurrent plan");
+  std::size_t offset = 4;
+  const auto word = [&](unsigned width) {
+    if (width > plan.size() - offset) throw std::runtime_error("Truncated sequence audit plan");
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= std::uint64_t(plan[offset++]) << (8 * i);
+    return value;
+  };
+  const auto points_count = word(4);
+  if (points_count == 0 || points_count > 32)
+    throw std::runtime_error("Invalid sequence audit positional capture count");
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> points;
+  for (std::size_t i = 0; i < points_count; ++i) {
+    const auto position = word(4);
+    const auto leaf = word(4);
+    if (position >= count || leaf >= kev_position_leaves)
+      throw std::runtime_error("Invalid sequence audit positional capture");
+    points.emplace_back(static_cast<std::uint32_t>(position), static_cast<std::uint32_t>(leaf));
+  }
+  const auto spans_count = word(4);
+  if (spans_count == 0 || spans_count > 3) throw std::runtime_error("Invalid sequence audit span count");
+  std::vector<opoi::SequenceSpan> spans;
+  std::uint32_t max_chunks = 0;
+  for (std::size_t i = 0; i < spans_count; ++i) {
+    const auto leaf = word(4);
+    const auto total = word(8);
+    const auto lo = word(8);
+    const auto hi = word(8);
+    if (leaf >= kev_sequence_leaves || total > (64U << 20) || lo >= hi || hi > total || lo % 1024 != 0)
+      throw std::runtime_error("Invalid sequence audit sequence span");
+    max_chunks = std::max(max_chunks, static_cast<std::uint32_t>((total + 1023) / 1024));
+    spans.push_back({static_cast<std::uint32_t>(leaf), lo, hi});
+  }
+  const auto weights_count = word(4);
+  if (weights_count > 6) throw std::runtime_error("Invalid sequence weight count");
+  std::vector<KevWeightRange> weights;
+  for (unsigned i = 0; i < weights_count; ++i) {
+    const auto lo = word(8);
+    const auto hi = word(8);
+    if (lo > hi || hi >= gguf.chunk_count() || hi - lo >= 4096)
+      throw std::runtime_error("Invalid sequence audit weight range");
+    weights.emplace_back(lo, hi);
+  }
+  if (offset != plan.size()) throw std::runtime_error("Trailing sequence audit plan data");
+
+  const auto rows = runtime.replay_trace_multi(trace, points, 64U << 10);
+  const auto sequence = runtime.replay_sequence(trace, spans, max_chunks);
+  std::string witness = duty;
+  append_le(witness, count, 4);
+  append_kev_hashes(witness, std::span(roots).first(count));
+  append_le(witness, trace.sequence_roots->size(), 4);
+  append_kev_hashes(witness, *trace.sequence_roots);
+  append_le(witness, rows.size(), 4);
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    append_le(witness, kev_position_leaves, 4);
+    append_kev_hashes(witness, std::span(trace.leaves).subspan(
+        points[i].first * kev_position_leaves, kev_position_leaves));
+    append_le(witness, rows[i].size(), 4);
+    append_kev_bytes(witness, rows[i]);
+  }
+  append_le(witness, sequence.size(), 4);
+  for (const auto &span : sequence) {
+    append_le(witness, span.bytes.size(), 4);
+    append_kev_bytes(witness, span.bytes);
+    append_le(witness, span.chunk_cvs.size(), 4);
+    append_kev_hashes(witness, span.chunk_cvs);
+  }
+  append_kev_weight_witness(witness, gguf, merkle, weights);
+  if (attention) {
+    append_le(witness, attention->parent_root.has_value(), 1);
+    if (attention->parent_root) append_kev_bytes(witness, *attention->parent_root);
+    append_le(witness, attention->parent_partials.size(), 4);
+    if (!attention->parent_partials.empty()) append_kev_bytes(witness, attention->parent_partials);
+  }
+  return exchange(attention ? "NXAB" : "NXQB", witness, true);
+}
+} // namespace
+
+std::vector<std::uint8_t> build_h18_kev_recurrent(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context) {
+  return build_kev_sequence_audit(oracle, runtime, gguf, merkle, manifest, capture, context, nullptr);
+}
+
+std::vector<std::uint8_t> build_h18_kev_attention(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context,
+    const H18AttentionPhase &phase) {
+  return build_kev_sequence_audit(oracle, runtime, gguf, merkle, manifest, capture, context, &phase);
+}
+
+std::vector<std::vector<std::uint8_t>> build_h18_kev_trace(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context,
+    const std::array<std::uint8_t, 32> &request_hash) {
+  using Phase = RustProofVerifier::KevTracePhase;
+  const auto &trace = capture.prompt;
+  const auto count = trace.prompt_positions;
+  const auto roots = kev_audit_roots(trace, context);
+  auto duty = kev_audit_duty(context, count);
+  duty.insert(8 + 32, reinterpret_cast<const char *>(request_hash.data()), request_hash.size());
+  const auto exchange = [&](std::string_view magic, const std::string &body, Phase phase) {
+    const auto frame = std::string(magic) + body;
+    return oracle.kev_trace(manifest, kev_bytes_of(frame), phase);
+  };
+  const auto read_word = [](std::span<const std::uint8_t> bytes, std::size_t &offset, unsigned width) {
+    if (width > bytes.size() - offset) throw std::runtime_error("Truncated Kev-4B stage-2 frame");
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= std::uint64_t(bytes[offset++]) << (8 * i);
+    return value;
+  };
+  const auto framing = [](std::span<const std::uint8_t> bytes, std::string_view magic) {
+    if (bytes.size() < 8 || std::string_view(reinterpret_cast<const char *>(bytes.data()), 4) != magic)
+      throw std::runtime_error("Invalid Kev-4B stage-2 response");
+  };
+  const auto plan = exchange("NXTP", duty, Phase::Captures);
+  framing(plan, "NXTC");
+  std::size_t offset = 4;
+  if (read_word(plan, offset, 4) != 2) throw std::runtime_error("Invalid stage-2 draw count");
+  for (unsigned i = 0; i < 2; ++i) {
+    (void)read_word(plan, offset, 8);
+    (void)read_word(plan, offset, 4);
+    (void)read_word(plan, offset, 8);
+    (void)read_word(plan, offset, 4);
+    for (unsigned optional = 0; optional < 2; ++optional) {
+      const auto present = read_word(plan, offset, 1);
+      if (present > 1) throw std::runtime_error("Invalid stage-2 capture flag");
+      if (present) (void)read_word(plan, offset, 4);
+    }
+  }
+  const auto prefix_position = read_word(plan, offset, 4);
+  const auto prefix_token = read_word(plan, offset, 4);
+  if (prefix_position >= count || trace.tokens[prefix_position] < 0 ||
+      static_cast<std::uint32_t>(trace.tokens[prefix_position]) != prefix_token)
+    throw std::runtime_error("Stage-2 replay is missing its request-bound token");
+  const auto n_points = read_word(plan, offset, 4);
+  if (n_points == 0 || n_points > 32) throw std::runtime_error("Invalid stage-2 capture count");
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> points;
+  for (std::size_t i = 0; i < n_points; ++i) {
+    const auto pos = read_word(plan, offset, 4);
+    const auto leaf = read_word(plan, offset, 4);
+    if (pos >= count || leaf >= kev_position_leaves) throw std::runtime_error("Invalid stage-2 capture location");
+    points.emplace_back(static_cast<std::uint32_t>(pos), static_cast<std::uint32_t>(leaf));
+  }
+  if (offset != plan.size()) throw std::runtime_error("Trailing stage-2 capture plan");
+  const auto rows = runtime.replay_trace_multi(trace, points, 64U << 10);
+  auto witness = duty;
+  append_le(witness, count, 4);
+  append_kev_hashes(witness, std::span(roots).first(count));
+  append_kev_bytes(witness, roots[count]);
+  append_le(witness, count, 4);
+  for (std::size_t i = 0; i < count; ++i) {
+    if (trace.tokens[i] < 0) throw std::runtime_error("Invalid stage-2 replay token");
+    append_le(witness, static_cast<std::uint32_t>(trace.tokens[i]), 4);
+    append_le(witness, trace.ubatch[i], 4);
+  }
+  append_le(witness, rows.size(), 4);
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    append_le(witness, kev_position_leaves, 4);
+    append_kev_hashes(witness, std::span(trace.leaves).subspan(
+        points[i].first * kev_position_leaves, kev_position_leaves));
+    append_le(witness, rows[i].size(), 4);
+    append_kev_bytes(witness, rows[i]);
+  }
+  auto empty_weights = witness;
+  append_le(empty_weights, 0, 4);
+  const auto weight_plan = exchange("NXTF", empty_weights, Phase::Weights);
+  framing(weight_plan, "NXTW");
+  offset = 4;
+  const auto n_weights = read_word(weight_plan, offset, 4);
+  if (n_weights == 0 || n_weights > 32) throw std::runtime_error("Invalid stage-2 weight plan count");
+  std::vector<KevWeightRange> weights;
+  for (std::size_t i = 0; i < n_weights; ++i) {
+    const auto lo = read_word(weight_plan, offset, 8);
+    const auto hi = read_word(weight_plan, offset, 8);
+    if (lo > hi || hi >= gguf.chunk_count() || hi - lo >= 4096)
+      throw std::runtime_error("Invalid stage-2 weight range");
+    weights.emplace_back(lo, hi);
+  }
+  if (offset != weight_plan.size()) throw std::runtime_error("Trailing stage-2 weight plan");
+  append_kev_weight_witness(witness, gguf, merkle, weights);
+  const auto output = exchange("NXTB", witness, Phase::Build);
+  framing(output, "NXTO");
+  offset = 4;
+  const auto pieces = read_word(output, offset, 4);
+  if (pieces == 0 || pieces > 3) throw std::runtime_error("Invalid stage-2 opening count");
+  std::vector<std::vector<std::uint8_t>> result;
+  for (std::size_t i = 0; i < pieces; ++i) {
+    const auto size = read_word(output, offset, 4);
+    if (size < 33 || size > (112U << 10) - 33 || size > output.size() - offset)
+      throw std::runtime_error("Invalid stage-2 opening length");
+    const auto view = std::span(output).subspan(offset, size);
+    result.emplace_back(view.begin(), view.end());
+    offset += size;
+  }
+  if (offset != output.size()) throw std::runtime_error("Trailing stage-2 opening data");
+  return result;
+}
+
+PreparedH18DecisionAudit PreparedH18DecisionAudit::sign_verified(
+    const H18DecisionAuditContext &context, H18AuditPiece piece, std::span<const std::uint8_t> opening,
+    const std::array<std::uint8_t, 32> &secret, const std::vector<std::uint64_t> &path) {
+  constexpr std::size_t overhead = 33 + 96;
+  consensus::Hash expected_seed{};
+  if (nexus_ai_audit_draw_seed(context.seed_block.data(), context.response_id.data(), expected_seed.data()) != 0 ||
+      expected_seed != context.draw_seed)
+    throw std::invalid_argument("H18 audit draw does not match the seed block");
+  if (opening.size() < 34 || opening.size() > (112U << 10) - 33)
+    throw std::invalid_argument("Invalid H18 audit body size");
+  if (piece == H18AuditPiece::Attention &&
+      nexus_ai_attention_phase_matches(opening.data(), opening.size(), context.response_id.data(),
+                                        path.data(), path.size()) != 1)
+    throw std::invalid_argument("H18 attention phase response or path mismatch");
+  std::vector<std::uint8_t> payload(opening.size() + overhead);
+  auto size = payload.size();
+  if (nexus_ai_sign_kev_piece(secret.data(), context.escrow.data(), context.response_id.data(),
+                            context.seed_block.data(), opening.data(), opening.size(),
+                            payload.data(), &size, static_cast<std::uint8_t>(piece)) != 0 ||
+      size != payload.size())
+    throw std::runtime_error("Cannot sign verified H18 audit body");
+
+  PreparedH18DecisionAudit audit;
+  audit.transaction_.set_subnetworkid("0600000000000000000000000000000000000000");
+  audit.transaction_.set_payload(encode_hex(payload));
+  const auto id = consensus_transaction_id(audit.transaction_);
+  if (!id) throw std::runtime_error("Cannot compute H18 audit transaction ID");
+  audit.transaction_id_ = encode_hex(*id);
+  audit.context_ = context;
+  audit.piece_ = piece;
+  audit.attention_path_ = path;
+  return audit;
+}
+
+std::optional<RecoveredKevReplay> recover_h18_kev_replay(
+    const std::filesystem::path &journal, const consensus::Hash &request,
+    const consensus::Hash &escrow) {
+  const auto dir = kev_replay_directory(journal);
+  std::string id(64, '\0');
+  struct ReplayBuffer {
+    NexusH15Buffer raw{};
+    ~ReplayBuffer() { nexus_h15_buffer_free(raw); }
+  } buffer;
+  const auto rc = nexus_ai_kev_replay_record(
+      reinterpret_cast<const std::uint8_t *>(dir.data()), dir.size(), request.data(),
+      nullptr, 0, reinterpret_cast<std::uint8_t *>(id.data()), &buffer.raw);
+  if (rc == 1) return std::nullopt;
+  if (rc != 0) throw std::runtime_error("Cannot recover the Kev-4B replay record");
+
+  // The bridge validates the full layout, request binding, transaction ID and
+  // record digest. Check the signature and recalculate the commitment before
+  // handing a restored capture to an audit producer.
+  std::span<const std::uint8_t> bytes(buffer.raw.data, buffer.raw.length);
+  const auto take = [&](std::size_t n) {
+    if (n > bytes.size()) throw std::runtime_error("Truncated Kev-4B replay record");
+    const auto value = bytes.first(n);
+    bytes = bytes.subspan(n);
+    return value;
+  };
+  const auto word = [&](std::size_t n) {
+    const auto value = take(n);
+    std::uint64_t parsed = 0;
+    for (std::size_t i = 0; i < n; ++i) parsed |= std::uint64_t(value[i]) << (8 * i);
+    return parsed;
+  };
+  take(68);
+  RecoveredKevReplay record;
+  record.response_id = std::move(id);
+  record.response_daa = word(8);
+  record.response_deadline_daa = word(8);
+  const auto count = static_cast<std::uint32_t>(word(4));
+  const auto signed_size = word(4);
+  const auto answer_size = word(4);
+  const auto payload = take(signed_size);
+  if (!stock_verify_response_signature(payload, request, escrow))
+    throw std::runtime_error("Invalid Kev-4B replay response signature");
+  const auto commitment = stock_response_trace_v2(payload);
+  if (!commitment || !commitment->tokens_root)
+    throw std::runtime_error("Kev-4B replay response has no decision commitment");
+  record.commitment = *commitment;
+  auto &capture = record.capture;
+  auto &prompt = capture.prompt;
+  prompt.prompt_positions = count;
+  const auto answer = take(answer_size);
+  capture.answer.assign(answer.begin(), answer.end());
+  prompt.tokens.resize(count);
+  prompt.ubatch.resize(count);
+  for (auto &token : prompt.tokens) {
+    token = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(word(4)));
+    if (token < 0) throw std::runtime_error("Invalid Kev-4B replay token");
+  }
+  for (auto &batch : prompt.ubatch) {
+    batch = static_cast<std::uint32_t>(word(4));
+    if (!batch) throw std::runtime_error("Invalid Kev-4B replay batch");
+  }
+  const auto load_hashes = [&](auto &hashes, std::size_t length) {
+    hashes.resize(length);
+    const auto encoded = take(length * 32);
+    std::memcpy(hashes.data(), encoded.data(), encoded.size());
+  };
+  load_hashes(prompt.leaves, count * kev_position_leaves);
+  load_hashes(prompt.sequence_roots.emplace(), kev_sequence_leaves);
+  const auto expected = commit_kev_decision(capture);
+  if (record.commitment.trace.stage != expected[40] ||
+      !std::equal(record.commitment.trace.root.begin(), record.commitment.trace.root.end(),
+                  expected.begin()) ||
+      !std::equal(record.commitment.tokens_root->begin(), record.commitment.tokens_root->end(),
+                  expected.begin() + 41))
+    throw std::runtime_error("Kev-4B replay capture does not match the signed commitment");
+  for (unsigned marker = 0; marker < answer[4]; ++marker) {
+    std::uint32_t position = 0;
+    for (unsigned byte = 0; byte < 4; ++byte)
+      position |= std::uint32_t(answer[5 + marker * 4 + byte]) << (8 * byte);
+    capture.positions.push_back(position);
+  }
+  capture.positions.push_back(count - 1);
+  capture.head_rows.resize(capture.positions.size());
+  for (auto &row : capture.head_rows)
+    for (auto &value : row)
+      value = std::bit_cast<float>(static_cast<std::uint32_t>(word(4)));
+
+  if (!bytes.empty()) throw std::runtime_error("Trailing Kev-4B replay record data");
+  return record;
+}
+
+std::uint32_t check_h18_kev_capture(RustProofVerifier &oracle,
+    opoi::StockLlamaRuntime &runtime, const std::filesystem::path &manifest_path) {
+  std::ifstream manifest_file(manifest_path, std::ios::binary);
+  if (!manifest_file) throw std::runtime_error("Cannot open the H18 Tier 0 attention manifest");
+  std::vector<std::uint8_t> manifest((1U << 20) + 1);
+  manifest_file.read(reinterpret_cast<char *>(manifest.data()), static_cast<std::streamsize>(manifest.size()));
+  if (!manifest_file.eof() || manifest_file.bad())
+    throw std::runtime_error("Cannot read a bounded H18 Tier 0 attention manifest");
+  manifest.resize(static_cast<std::size_t>(manifest_file.gcount()));
+  const auto layout = oracle.kev_manifest_plan(manifest);
+  const std::vector<std::uint8_t> request{
+      'K','X','D','Q',1,0,1,0,0,0,'s',1,0,0,0,'q',1,1,0,'a',1,0,'d'};
+  const auto plan = oracle.render_decision({}, request);
+
+  runtime.configure_kev(manifest, layout, 2048);
+  const auto capture = runtime.trace_kev_plan(plan);
+  if (capture.answer.size() != 13 || !capture.prompt.sequence_roots ||
+      capture.prompt.sequence_roots->size() != 2304)
+    throw std::runtime_error("Kev-4B returned an incomplete decision trace");
+  return capture.prompt.prompt_positions;
+}
+
+std::vector<PreparedH18DecisionAudit> prepare_h18_kev_replay_audit(
+    RustProofVerifier &oracle, opoi::StockLlamaRuntime &runtime, const model::ReadOnlyGguf &gguf,
+    const model::SparseMerkleIndex &merkle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context,
+    const std::array<std::uint8_t, 32> &request, const std::array<std::uint8_t, 32> &secret,
+    H18AuditPiece piece, const H18AttentionPhase &attention) {
+  if (context.accepted_daa < consensus::h18_activation_daa)
+    throw std::invalid_argument("Invalid H18 audit duty era");
+  ::keryx::nexus::ai::OpeningReplayBoundary::checkpoint();
+  std::vector<std::vector<std::uint8_t>> bodies;
+  switch (piece) {
+    case H18AuditPiece::Trace:
+      bodies = build_h18_kev_trace(oracle, runtime, gguf, merkle, manifest, capture, context, request);
+      break;
+    case H18AuditPiece::Attention:
+      bodies.push_back(build_h18_kev_attention(oracle, runtime, gguf, merkle, manifest, capture, context, attention));
+      break;
+    case H18AuditPiece::Recurrent:
+      bodies.push_back(build_h18_kev_recurrent(oracle, runtime, gguf, merkle, manifest, capture, context));
+      break;
+    case H18AuditPiece::Residual:
+      bodies.push_back(build_h18_kev_residual(oracle, runtime, gguf, merkle, manifest, capture, context));
+      break;
+    case H18AuditPiece::Decision:
+      throw std::invalid_argument("Decision openings require the dedicated commitment verifier");
+  }
+  std::vector<PreparedH18DecisionAudit> prepared;
+  for (const auto &body : bodies)
+    prepared.push_back(PreparedH18DecisionAudit::sign_verified(context, piece, body, secret, attention.path));
+  return prepared;
+}
+
+PreparedH18DecisionAudit prepare_h18_decision_audit(
+    const H18DecisionAuditContext &context, std::span<const std::uint8_t> opening,
+    const std::array<std::uint8_t, 32> &secret, RustProofVerifier &verifier) {
+  constexpr std::size_t envelope_and_signature = 33 + 96;
+  constexpr std::size_t max_body = 112U << 10;
+  const auto &trace = context.commitment.trace;
+  if (context.accepted_daa < consensus::h18_activation_daa ||
+      trace.stage != 2 || !context.commitment.tokens_root ||
+      trace.prompt_positions < 2 || trace.prompt_positions != trace.total_positions ||
+      opening.size() < 34 || opening.size() > max_body - 33)
+    throw std::invalid_argument("Invalid H18 decision audit dimensions");
+  std::vector<std::uint8_t> payload(opening.size() + envelope_and_signature);
+  auto size = payload.size();
+  if (nexus_ai_sign_kev_opening(secret.data(), context.escrow.data(), context.response_id.data(),
+                                context.seed_block.data(), opening.data(), opening.size(),
+                                payload.data(), &size) != 0 || size != payload.size())
+    throw std::runtime_error("Cannot sign H18 decision opening for the requested duty");
+
+  std::string frame{"NXKS"};
+  const auto append_hash = [&](const auto &hash) {
+    frame.append(reinterpret_cast<const char *>(hash.data()), hash.size());
+  };
+  append_le(frame, context.accepted_daa, 8);
+  append_hash(context.response_id);
+  append_hash(context.draw_seed);
+  append_hash(trace.root);
+  append_hash(*context.commitment.tokens_root);
+  append_le(frame, trace.prompt_positions, 4);
+  append_le(frame, trace.total_positions, 4);
+  append_hash(context.seed_block);
+  append_hash(context.escrow);
+  frame.append(reinterpret_cast<const char *>(payload.data()), payload.size());
+  verifier.verify_signed_decision({reinterpret_cast<const std::uint8_t *>(frame.data()), frame.size()});
+
+  PreparedH18DecisionAudit audit;
+  audit.transaction_.set_subnetworkid("0600000000000000000000000000000000000000");
+  audit.transaction_.set_payload(encode_hex(payload));
+  const auto id = consensus_transaction_id(audit.transaction_);
+  if (!id) throw std::runtime_error("Cannot compute H18 audit transaction ID");
+  audit.transaction_id_ = encode_hex(*id);
+  audit.context_ = context;
+  return audit;
+}
 
 ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::uint64_t daa,
     const std::vector<ServiceProvider> &providers, const AiResponseEffects &effects,
     std::optional<std::uint64_t> deadline, std::optional<std::uint64_t> current_daa) {
-  if (!effects.infer || !effects.publish_and_readback || !effects.submit || !effects.reconcile) return ServeResult::Failed;
+  if (!effects.submit || !effects.reconcile) return ServeResult::Failed;
   std::string why;
   auto parsed = parse_request(tx, daa, &why, config_.network);
   if (!parsed) return ServeResult::Failed;
   if (!stock_verify_escrow_delegation(config_.payout_address, config_.escrow_pubkey,
                                       config_.delegation_signature)) return ServeResult::Failed;
   if (parsed->model_id != config_.model_id) return ServeResult::NotAssigned;
+  if (parsed->is_decision) {
+    if (parsed->model_id != kev_4b_model_id || !config_.native_h15 ||
+        !effects.infer_decision || !effects.persist_decision || !effects.request_admission ||
+        daa < config_.private_inline_activation_daa)
+      return ServeResult::Failed;
+  } else if (!effects.infer || !effects.publish_and_readback) {
+    return ServeResult::Failed;
+  }
   const auto id = parsed->stable_id;
   auto expiry = deadline.value_or(parsed->observed_daa > UINT64_MAX - stock_response_window_daa
       ? UINT64_MAX : parsed->observed_daa + stock_response_window_daa);
   // With a canonical admission source, a legacy estimate cannot expire an H15 duty.
   if(effects.request_admission)expiry=UINT64_MAX;
+  std::uint64_t admission_daa = 0;
   auto now_daa=[&] {
     auto value=effects.current_daa?effects.current_daa():current_daa.value_or(daa);
-    return std::max(value,daa);
+    return std::max({value, daa, admission_daa});
   };
+  auto admission_state = AiRequestAdmission::State::Unavailable;
   const auto refresh_admission=[&]() {
     if(!effects.request_admission)return false;
     const auto status=effects.request_admission(id);
+    admission_state = status.state;
+    if (parsed->is_decision) admission_daa = std::max(admission_daa, status.virtual_daa);
     if(status.state==AiRequestAdmission::State::Awaiting)
       expiry=status.deadline_daa?status.deadline_daa:UINT64_MAX;
     if(status.state!=AiRequestAdmission::State::Closed)return false;
@@ -793,8 +1484,19 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
   if(refresh_admission())return ServeResult::NotAwaited;
   const auto assignment = classify_assignment(*parsed, config_.service_identity,
       hex_encode(config_.escrow_pubkey.data(), config_.escrow_pubkey.size()), config_.tier, providers);
-  if(config_.native_h15&&parsed->is_private&&effects.recover_traced){
-    if(const auto saved=effects.recover_traced(parsed->request_hash)){
+  if (config_.native_h15 && parsed->is_private && (parsed->is_decision || effects.recover_traced)) {
+    std::optional<std::string> saved;
+    try {
+      if (parsed->is_decision) {
+        const auto replay = recover_h18_kev_replay(config_.journal_path, parsed->request_hash,
+                                                  config_.escrow_pubkey);
+        if (replay) saved = replay->response_id;
+      }
+      if (!saved && effects.recover_traced) saved = effects.recover_traced(parsed->request_hash);
+    } catch (...) {
+      return ServeResult::Failed;
+    }
+    if (saved) {
       (void)journal_.begin(id);const auto old=journal_.get(id);
       if(old&&(old->state==ResponseState::RpcAcknowledged||old->state==ResponseState::ChainObserved||old->state==ResponseState::Finalized))return ServeResult::Duplicate;
       if(!journal_.recover_persisted_response(id,*saved))return ServeResult::Failed;
@@ -805,6 +1507,8 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
       return ServeResult::WaitingReconciliation;
     }
   }
+  if (parsed->is_decision && admission_state != AiRequestAdmission::State::Awaiting)
+    return ServeResult::WaitingReconciliation;
   if (!journal_.begin(id)) {
     const auto old = journal_.get(id);
     if (!old) return ServeResult::Failed;
@@ -851,9 +1555,13 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
   if (!payload || !journal_.transition(id, ResponseState::RequestValidated)) {
     (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed;
   }
-  const auto h15_at=config_.network=="mainnet"?140'115'000ULL:3'500ULL;
-  const bool native_capable=config_.native_h15&&effects.infer_traced&&effects.persist_trace;
-  const auto require_era=[&](std::uint64_t at) {if(at>=h15_at&&!native_capable)throw std::runtime_error("H15 native audit runtime unavailable");};
+  const auto h15_active = [&](std::uint64_t daa) {
+    return (protocol::flags(config_.network, daa) & protocol::h15_flag) != 0;
+  };
+  const bool native_capable=config_.native_h15 && (parsed->is_decision
+      ? bool(effects.infer_decision && effects.persist_decision)
+      : bool(effects.infer_traced && effects.persist_trace));
+  const auto require_era=[&](std::uint64_t at) {if(h15_active(at)&&!native_capable)throw std::runtime_error("H15 native audit runtime unavailable");};
   try { require_era(now_daa()); }
   catch (...) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
   std::vector<std::uint8_t> prompt_bytes; bool is_private = false;
@@ -864,7 +1572,8 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
   if (open_rc != 0 || is_private != parsed->is_private) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
   std::string prompt;
   try {
-    prompt = is_private ? prompt_from_private(prompt_bytes) : std::string(prompt_bytes.begin(), prompt_bytes.end());
+    prompt = is_private
+        ? prompt_from_private(prompt_bytes) : std::string(prompt_bytes.begin(), prompt_bytes.end());
   }
   catch (const std::exception &e) {
     if (effects.submission_diagnostic) effects.submission_diagnostic("", 0, std::string("prompt_exception: ") + e.what(), "");
@@ -873,8 +1582,23 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
   catch (...) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
   (void)journal_.transition(id, ResponseState::Inferencing);
   std::string answer;std::optional<AiTracedAnswer> traced;
+  std::optional<opoi::KevDecisionTrace> decision;
   try { answer = measured_phase(effects,"inference",[&] {
-    if(is_private&&now_daa()>=h15_at){traced=effects.infer_traced(prompt,parsed->max_tokens,parsed->request_hash);return traced->answer;}
+    if (parsed->is_decision) {
+      decision.emplace(effects.infer_decision(prompt, *parsed));
+      traced.emplace();
+      traced->commitment = commit_kev_decision(*decision);
+      traced->sealed_plaintext.resize(2053);
+      auto size = traced->sealed_plaintext.size();
+      if (nexus_ai_wrap_kev_answer(decision->answer.data(), decision->answer.size(),
+                                  traced->commitment.data(), traced->commitment.size(),
+                                  traced->sealed_plaintext.data(), &size) != 0 ||
+          size > traced->sealed_plaintext.size())
+        throw std::runtime_error("Invalid Kev-4B decision or commitment");
+      traced->sealed_plaintext.resize(size);
+      return std::string{}; // A decision carries zero response words.
+    }
+    if(is_private&&h15_active(now_daa())){traced=effects.infer_traced(prompt,parsed->max_tokens,parsed->request_hash);return traced->answer;}
     return effects.infer(prompt, parsed->max_tokens);
   }); }
   catch (const std::exception &e) {
@@ -900,9 +1624,9 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
     while (end > 0 && (static_cast<unsigned char>(answer[end]) & 0xc0U) == 0x80U) --end;
     answer.resize(end);
   }
-  if (answer.empty()) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
+  if (answer.empty() && !parsed->is_decision) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
   const auto response_daa=now_daa();
-  try { require_era(response_daa);if(is_private&&response_daa>=h15_at&&!traced)throw std::runtime_error("H15 crossed during untraced generation"); }
+  try { require_era(response_daa);if(is_private&&h15_active(response_daa)&&!traced)throw std::runtime_error("H15 crossed during untraced generation"); }
   catch (...) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
   if (response_daa > expiry) { (void)journal_.transition(id, ResponseState::Expired); return ServeResult::Expired; }
   (void)journal_.transition(id, ResponseState::ResponsePrepared);
@@ -921,6 +1645,15 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
       cid = measured_phase(effects,"ipfs_publish_readback",[&] {return effects.publish_and_readback(answer_bytes);});
     }
   } catch (...) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
+  if (decision) {
+    if (refresh_admission()) return ServeResult::NotAwaited;
+    if (admission_state != AiRequestAdmission::State::Awaiting)
+      return ServeResult::WaitingReconciliation;
+    if (now_daa() > expiry) {
+      (void)journal_.transition(id, ResponseState::Expired);
+      return ServeResult::Expired;
+    }
+  }
   if (response_daa >= config_.signed_response_activation_daa) {
     auto signed_payload = measured_phase(effects,"response_sign",[&] {
       if(traced){
@@ -948,11 +1681,25 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
     response.set_gas(0); response.set_payload(encode_hex(signed_payload));
     if (!journal_.transition(id, ResponseState::TransactionPrepared)) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
     const auto txid = measured_phase(effects,"transaction_build",[&] {return official_txid(response);});
+    if (decision) {
+      if (refresh_admission()) return ServeResult::NotAwaited;
+      if (admission_state != AiRequestAdmission::State::Awaiting)
+        return ServeResult::WaitingReconciliation;
+    }
     if(now_daa()>expiry){(void)journal_.transition(id,ResponseState::Expired);return ServeResult::Expired;}
     try { require_era(now_daa()); }
     catch (...) { (void)journal_.transition(id, ResponseState::Failed); return ServeResult::Failed; }
-    if(traced){try{effects.persist_trace(txid,signed_payload,response_daa,expiry);}catch(...){(void)journal_.transition(id,ResponseState::Failed);return ServeResult::Failed;}}
-    (void)journal_.transition(id, ResponseState::Submitting, txid);
+    try {
+      if (decision) {
+        effects.persist_decision(txid, signed_payload, response_daa, expiry, *parsed, *decision);
+        persist_kev_replay(config_.journal_path, txid, *parsed, signed_payload, response_daa, expiry, *decision);
+      }
+      else if (traced) effects.persist_trace(txid, signed_payload, response_daa, expiry);
+    } catch (...) {
+      (void)journal_.transition(id, ResponseState::Failed);
+      return ServeResult::Failed;
+    }
+    if (!journal_.transition(id, ResponseState::Submitting, txid)) return ServeResult::Failed;
     // The node may see a DAG request before its private-request admission index is
     // populated. Stock retains the signed transaction and retries at 3 s, at most
     // 100 times. Retry ONLY that exact policy error for our verified private body.
@@ -964,6 +1711,8 @@ ServeResult AiResponseService::serve(const protowire::RpcTransaction &tx, std::u
     constexpr std::uint32_t max_attempts = 100;
     for (std::uint32_t attempt = 1; attempt <= max_attempts; ++attempt) {
       if(refresh_admission())return ServeResult::NotAwaited;
+      if (decision && admission_state != AiRequestAdmission::State::Awaiting)
+        return ServeResult::WaitingReconciliation;
       if (now_daa() > expiry) {
         (void)journal_.transition(id, ResponseState::Expired); return ServeResult::Expired;
       }
@@ -1147,6 +1896,78 @@ AiResponseEffects::SubmitResult AiResponseTransport::submit(
   if (result.transactionid().empty() || result.transactionid() != expected_txid)
     return {AiResponseEffects::SubmitResult::State::Unknown, "node response transaction ID mismatch or absent"};
   return {AiResponseEffects::SubmitResult::State::Acknowledged, "mempool acknowledged; chain inclusion not implied"};
+}
+
+AiResponseEffects::SubmitResult AiResponseTransport::submit_h18_audit(
+    const PreparedH18DecisionAudit &audit, network::SubmissionLedger &ledger, bool authorized) {
+  using Outcome = AiResponseEffects::SubmitResult::State;
+  using State = network::SubmissionLedger::State;
+  const auto id = consensus_transaction_id(audit.transaction_);
+  if (!id || encode_hex(*id) != audit.transaction_id_)
+    return {Outcome::Unknown, "H18 audit transaction identity unavailable"};
+  if (const auto previous = ledger.lookup(*id)) {
+    if (*previous == State::Acknowledged || *previous == State::ChainObserved)
+      return {Outcome::Acknowledged, "H18 audit already acknowledged"};
+    if (*previous == State::Rejected)
+      return {Outcome::Rejected, "H18 audit previously rejected"};
+    if (known(audit.transaction_id_) && ledger.observe(*id, State::Acknowledged, *id))
+      return {Outcome::Acknowledged, "H18 audit reconciled in the mempool"};
+    return {Outcome::Unknown, "H18 audit has an unresolved durable intent"};
+  }
+  if (!authorized) return {Outcome::Unknown, "H18 audit submission is disabled"};
+
+  const auto query_duty = [&] {
+    const auto deadline = std::chrono::system_clock::now() + std::chrono::seconds(3);
+    const auto &channel = impl_->channel;
+    if (!channel->WaitForConnected(deadline)) return false;
+    auto stub = protowire::RPC::NewStub(channel);
+    grpc::ClientContext rpc;
+    rpc.set_deadline(deadline);
+    auto stream = stub->MessageStream(&rpc);
+    if (!stream) return false;
+
+    const auto response_id = encode_hex(audit.context_.response_id);
+    const auto escrow = encode_hex(audit.context_.escrow);
+    protowire::KaspadRequest request;
+    request.set_id(1);
+    auto *query = request.mutable_getawaitedopeningsrequest();
+    query->add_responsetxids(response_id);
+    query->set_escrowpubkey(escrow);
+    protowire::KaspadResponse reply;
+    if (!stream->Write(request) || !stream->WritesDone() || !stream->Read(&reply)) {
+      rpc.TryCancel();
+      (void)stream->Finish();
+      return false;
+    }
+    if (!stream->Finish().ok() || reply.id() != request.id() || !reply.has_getawaitedopeningsresponse())
+      return false;
+    const auto &duties = reply.getawaitedopeningsresponse();
+    if (duties.has_error() || duties.openings_size() != 1) return false;
+    const auto &duty = duties.openings(0);
+    const auto piece = static_cast<unsigned>(audit.piece_);
+    if (audit.piece_ == H18AuditPiece::Attention &&
+        !std::equal(duty.attentionpath().begin(), duty.attentionpath().end(),
+                    audit.attention_path_.begin(), audit.attention_path_.end()))
+      return false;
+    constexpr unsigned h18_tier0_pieces = 31;
+    return duty.responsetxid() == response_id && duty.escrowpubkey() == escrow &&
+        duty.seed() == encode_hex(audit.context_.draw_seed) &&
+        duty.accepteddaa() == audit.context_.accepted_daa &&
+        duties.virtualdaascore() >= duty.accepteddaa() &&
+        duties.virtualdaascore() <= duty.deadlinedaa() &&
+        (duty.pieces() & piece) != 0 && (duty.pieces() & ~h18_tier0_pieces) == 0;
+  };
+  if (!query_duty()) return {Outcome::Unknown, "H18 decision audit is not currently awaited"};
+  const auto payload = decode_hex(audit.transaction_.payload());
+  if (!payload || !ledger.reserve(*id, consensus::blake3_hash(*payload)) ||
+      !ledger.observe(*id, State::Sent))
+    return {Outcome::Unknown, "H18 decision audit reservation unavailable"};
+  const auto result = submit(audit.transaction_, audit.transaction_id_);
+  const auto state = result.state == Outcome::Acknowledged ? State::Acknowledged
+      : result.state == Outcome::Rejected ? State::Rejected : State::Unknown;
+  if (!ledger.observe(*id, state, *id))
+    return {Outcome::Unknown, "H18 decision audit receipt could not be recorded"};
+  return result;
 }
 
 bool ai_response_transaction_known(std::string_view endpoint,std::string_view txid) {

@@ -16,7 +16,8 @@ pub fn run() {
         let n = input.read(&mut header[..1]).expect("read verification frame");
         if n == 0 { return; }
         input.read_exact(&mut header[1..]).expect("truncated verification frame");
-        assert_eq!(&header[..4], b"NXVR");
+        let kind = &header[..4];
+        assert!(kind == b"NXVR" || kind == b"NXKP" || kind == b"NXKS" || kind == b"NXKM" || kind == b"NXRP" || kind == b"NXRB" || kind == b"NXQP" || kind == b"NXQB" || kind == b"NXAP" || kind == b"NXAB" || kind == b"NXTP" || kind == b"NXTF" || kind == b"NXTB");
         assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 1);
         let id = u64::from_le_bytes(header[8..16].try_into().unwrap());
         assert!(id > last_id, "replayed verification frame");
@@ -24,6 +25,72 @@ pub fn run() {
         let context_len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
         let trace_len = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
         let proof_len = u32::from_le_bytes(header[24..28].try_into().unwrap()) as usize;
+        if kind == b"NXKS" {
+            assert!(context_len <= (112 << 10) + 308 && trace_len == 0 && proof_len == 0);
+            context.resize(context_len, 0);
+            input.read_exact(&mut context).expect("truncated signed decision capture");
+            let result = crate::decision::verify_signed(&context);
+            response.clear();
+            response.extend_from_slice(b"NXKV");
+            response.extend_from_slice(&1u32.to_le_bytes());
+            response.extend_from_slice(&id.to_le_bytes());
+            response.extend_from_slice(&u32::from(result.is_err()).to_le_bytes());
+            response.extend_from_slice(blake3::hash(&context).as_bytes());
+            output.write_all(&response).expect("signed decision verification response");
+            output.flush().expect("signed decision verification flush");
+            continue;
+        }
+        if matches!(kind, b"NXKP" | b"NXKM" | b"NXRP" | b"NXRB" | b"NXQP" | b"NXQB" | b"NXAP" | b"NXAB" | b"NXTP" | b"NXTF" | b"NXTB") {
+            let plan = if kind == b"NXKP" {
+                assert_eq!(context_len, 32);
+                assert!(trace_len <= 1 << 20 && proof_len == 0);
+                context.resize(context_len + trace_len, 0);
+                input.read_exact(&mut context).expect("truncated decision request");
+                crate::decision::plan(&context[..32], &context[32..])
+            } else if kind == b"NXKM" {
+                assert!(context_len > 0 && context_len <= 1 << 20 && trace_len == 0 && proof_len == 0);
+                context.resize(context_len, 0);
+                input.read_exact(&mut context).expect("truncated decision manifest");
+                crate::decision::manifest_plan_bytes(&context)
+            } else {
+                let cap = if matches!(kind, b"NXQB" | b"NXAB" | b"NXTF" | b"NXTB") { 8 << 20 } else { 2 << 20 };
+                assert!(context_len > 0 && context_len <= 1 << 20 && trace_len <= cap && proof_len == 0);
+                context.resize(context_len + trace_len, 0);
+                input.read_exact(&mut context).expect("truncated residual request");
+                let (manifest, frame) = context.split_at(context_len);
+                let mut proof = Vec::new();
+                let result = if matches!(kind, b"NXQP" | b"NXQB") {
+                    crate::recurrent::run_bytes(manifest, kind == b"NXQB", frame, &mut proof)
+                } else if matches!(kind, b"NXAP" | b"NXAB") {
+                    crate::attention::run_bytes(manifest, kind == b"NXAB", frame, &mut proof)
+                } else if matches!(kind, b"NXTP" | b"NXTF" | b"NXTB") {
+                    let mode = match kind {
+                        b"NXTP" => "plan-h18-trace",
+                        b"NXTF" => "plan-h18-trace-weights",
+                        _ => "build-h18-trace",
+                    };
+                    crate::trace_piece::run_bytes(manifest, mode, frame, &mut proof)
+                } else {
+                    crate::residual::run_bytes(manifest, kind == b"NXRB", frame, &mut proof)
+                };
+                if let Err(reason) = result {
+                    eprintln!("Kev audit rejected: {reason}");
+                }
+                result.map(|_| proof)
+            };
+            response.clear();
+            response.extend_from_slice(b"NXKA");
+            response.extend_from_slice(&1u32.to_le_bytes());
+            response.extend_from_slice(&id.to_le_bytes());
+            response.extend_from_slice(&u32::from(plan.is_err()).to_le_bytes());
+            response.extend_from_slice(blake3::hash(&context).as_bytes());
+            let bytes = plan.unwrap_or_default();
+            response.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            output.write_all(&response).expect("decision plan response");
+            output.write_all(&bytes).expect("decision plan bytes");
+            output.flush().expect("decision plan flush");
+            continue;
+        }
         assert_eq!(context_len, 225);
         assert_eq!(trace_len, 28 + 257 * 1024 + 256 * 8);
         assert!(proof_len > 0 && proof_len <= 2 * 1024 * 1024);

@@ -15,14 +15,15 @@ public:
     std::vector<std::uint8_t> record;
   };
   using Infer =
-      std::function<Capture(std::string_view, std::uint32_t, const Hash &)>;
+      std::function<Capture(std::string_view, std::uint32_t, const Hash &, std::uint32_t)>;
   using Open = std::function<std::vector<std::uint8_t>(
       std::span<const std::uint8_t>, const Hash &, const Hash &, const Hash &,
       std::span<const std::uint64_t>, std::span<const std::uint8_t>)>;
   PoolAiService(std::filesystem::path, const Hash &, Infer, Open);
   // Returns method+params, never a signed transaction or a share receipt.
   std::string handle(std::string_view pool_scope, std::string_view worker,
-                     std::string_view wire);
+                     std::string_view wire, std::uint64_t job_daa = 0,
+                     std::function<bool()> replay_yield_requested = {});
 
 private:
   std::filesystem::path root_;

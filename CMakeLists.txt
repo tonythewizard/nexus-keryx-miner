@@ -447,13 +447,13 @@ int main() {
     target_link_libraries(nexus-full-vram-probe PRIVATE CUDA::cudart OpenSSL::Crypto)
   endif()
   if(NEXUS_ENABLE_GRPC)
-    add_executable(nexus-live-vulkan-worker src/model/live_vulkan_worker.cpp)
+    add_executable(nexus-live-vulkan-worker src/model/live_vulkan_worker.cpp src/gpu/opencl_probe.cpp)
     target_compile_definitions(nexus-live-vulkan-worker PRIVATE
       NEXUS_ENABLE_VULKAN_WORKER=1
       NEXUS_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
       NEXUS_RECOVERY_ROOT="${NEXUS_RECOVERY_ROOT}")
     target_include_directories(nexus-live-vulkan-worker PRIVATE "${PROTO_GEN}")
-    target_link_libraries(nexus-live-vulkan-worker PRIVATE nexus_grpc nexus_model nexus_consensus)
+    target_link_libraries(nexus-live-vulkan-worker PRIVATE nexus_grpc nexus_model nexus_consensus ${CMAKE_DL_LIBS})
   endif()
   if(NEXUS_LIVE_CAPTURE_DIR AND EXISTS "${NEXUS_LIVE_CAPTURE_DIR}/live-mainnet.capture")
     add_test(NAME live_template_header_consensus COMMAND nexus-live-header-capture-check
@@ -843,7 +843,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_executable(nexus-grpc-submit-mock-test tests/grpc_submit_mock.cpp)
     target_include_directories(nexus-grpc-submit-mock-test PRIVATE include "${PROTO_GEN}")
     target_link_libraries(nexus-grpc-submit-mock-test PRIVATE nexus_grpc nexus_model)
-    if(NEXUS_RUST_ORACLE AND EXISTS "${NEXUS_RUST_ORACLE}")
+    if(NEXUS_TEST_MODEL OR NEXUS_TEST_TREE OR NEXUS_TEST_TREE_META)
       set(NEXUS_TEST_WORKSPACE "${NEXUS_RECOVERY_ROOT}")
 
 
@@ -865,7 +865,7 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
       set_tests_properties(official_submit_block_mock_protocol PROPERTIES
         TIMEOUT 900 SKIP_RETURN_CODE 77 LABELS "consensus;submit-mock;authentic-gguf")
     else()
-      message(FATAL_ERROR "Authentic-proof SubmitBlock mock requires NEXUS_RUST_ORACLE")
+      message(STATUS "Skipping authentic-proof SubmitBlock mock: no external model fixtures configured")
     endif()
   endif()
 endif()
@@ -881,7 +881,15 @@ add_test(NAME bounded_merkle_prefetch_and_upper_parity COMMAND nexus-merkle-pref
 
 add_executable(nexus-proof-transport-test tests/proof_transport_test.cpp)
 target_link_libraries(nexus-proof-transport-test PRIVATE nexus_consensus nexus_capture)
+if(TARGET nexus_grpc)
+  target_link_libraries(nexus-proof-transport-test PRIVATE nexus_grpc)
+  target_compile_definitions(nexus-proof-transport-test PRIVATE NEXUS_TEST_HAS_AI_SIGNER=1)
+endif()
 add_test(NAME bounded_proof_artifacts_and_chain_notifications COMMAND nexus-proof-transport-test)
+if(NEXUS_RUST_ORACLE AND EXISTS "${NEXUS_RUST_ORACLE}")
+  add_test(NAME h18_decision_render_transport COMMAND nexus-proof-transport-test "${NEXUS_RUST_ORACLE}")
+endif()
+
 
 if(Python3_Interpreter_FOUND AND NEXUS_RUST_ORACLE AND
    EXISTS "${NEXUS_AI_PREEMPTION_CONTEXT}" AND EXISTS "${NEXUS_AI_PREEMPTION_TRACE}")

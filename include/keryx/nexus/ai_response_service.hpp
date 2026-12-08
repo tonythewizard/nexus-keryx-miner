@@ -1,6 +1,7 @@
 #pragma once
 
 #include "keryx/nexus/ai_service.hpp"
+#include "keryx/nexus/trace_capture.hpp"
 #include "rpc.pb.h"
 
 #include <array>
@@ -16,6 +17,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace keryx::nexus { class RustProofVerifier; }
+namespace keryx::nexus::opoi { class StockLlamaRuntime; }
+namespace keryx::nexus::model { class ReadOnlyGguf; class SparseMerkleIndex; }
+namespace keryx::nexus::network { class SubmissionLedger; }
 
 namespace keryx::nexus::ai {
 
@@ -101,6 +107,10 @@ struct AiResponseEffects {
   std::function<void(std::string_view phase, std::uint64_t elapsed_ns)> phase_timing;
   std::function<std::string(std::string_view prompt, std::uint32_t max_tokens)> infer;
   std::function<AiTracedAnswer(std::string_view,std::uint32_t,const std::array<std::uint8_t,32>&)> infer_traced;
+  std::function<opoi::KevDecisionTrace(std::string_view, const Request &)> infer_decision;
+  // Persist the capture used to compute the signed commitment before submission.
+  std::function<void(std::string_view, std::span<const std::uint8_t>, std::uint64_t,
+                     std::uint64_t, const Request &, const opoi::KevDecisionTrace &)> persist_decision;
   // Must fsync trace and audit intent before SUBMITTING; never sends a transaction.
   std::function<void(std::string_view,std::span<const std::uint8_t>,std::uint64_t,std::uint64_t)> persist_trace;
   std::function<std::optional<std::string>(const std::array<std::uint8_t,32>&)> recover_traced;
@@ -246,6 +256,7 @@ std::array<std::uint8_t, 34> ipfs_publish_and_readback(
     std::string_view api_url, std::span<const std::uint8_t> body);
 // One bounded channel for this verified endpoint; streams and deadlines remain
 // per-operation. No automatic transaction replay after ambiguous outcomes.
+class PreparedH18DecisionAudit;
 class AiResponseTransport final {
 public:
   explicit AiResponseTransport(std::string_view endpoint);
@@ -253,6 +264,8 @@ public:
   AiResponseTransport(const AiResponseTransport&)=delete;
   AiResponseTransport& operator=(const AiResponseTransport&)=delete;
   AiResponseEffects::SubmitResult submit(const protowire::RpcTransaction &, std::string_view expected_txid);
+  AiResponseEffects::SubmitResult submit_h18_audit(
+      const PreparedH18DecisionAudit &, network::SubmissionLedger &, bool authorized);
   bool known(std::string_view txid);
   AiRequestAdmission request_admission(std::string_view request_id,
       std::string_view escrow_pubkey, std::string_view service_identity);
@@ -280,6 +293,98 @@ struct ResponseTraceCommitmentV2 {
   std::optional<std::array<std::uint8_t,32>> tokens_root;
 };
 std::optional<ResponseTraceCommitmentV2> stock_response_trace_v2(std::span<const std::uint8_t> payload);
+
+struct RecoveredKevReplay {
+  std::string response_id;
+  std::uint64_t response_daa{}, response_deadline_daa{};
+  ResponseTraceCommitmentV2 commitment;
+  opoi::KevDecisionTrace capture;
+};
+std::optional<RecoveredKevReplay> recover_h18_kev_replay(
+    const std::filesystem::path &journal, const std::array<std::uint8_t, 32> &request,
+    const std::array<std::uint8_t, 32> &escrow);
+
+// All fields refer to the same canonical audit duty.
+struct H18DecisionAuditContext {
+  std::uint64_t accepted_daa{};
+  std::array<std::uint8_t, 32> response_id{}, draw_seed{}, seed_block{}, escrow{};
+  ResponseTraceCommitmentV2 commitment;
+};
+
+// The caller owns the CUDA inference lease and configures the authenticated Kev manifest.
+std::vector<std::uint8_t> build_h18_kev_residual(
+    RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+    const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &);
+
+std::vector<std::uint8_t> build_h18_kev_recurrent(
+    RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+    const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &);
+
+struct H18AttentionPhase {
+  std::vector<std::uint64_t> path;
+  std::optional<std::array<std::uint8_t, 32>> parent_root;
+  std::vector<std::uint8_t> parent_partials;
+};
+std::vector<std::uint8_t> build_h18_kev_attention(
+    RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+    const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &, const H18AttentionPhase &);
+
+std::vector<std::vector<std::uint8_t>> build_h18_kev_trace(
+    RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+    const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &,
+    const std::array<std::uint8_t, 32> &request_hash);
+
+// Exercises the authenticated native decision runtime with a bounded local fixture.
+std::uint32_t check_h18_kev_capture(RustProofVerifier &, opoi::StockLlamaRuntime &,
+                                    const std::filesystem::path &attention_manifest);
+
+enum class H18AuditPiece : std::uint8_t { Trace = 1, Attention = 2, Recurrent = 4, Residual = 8, Decision = 16 };
+
+class PreparedH18DecisionAudit final {
+public:
+  const protowire::RpcTransaction &transaction() const noexcept { return transaction_; }
+  const std::string &transaction_id() const noexcept { return transaction_id_; }
+
+private:
+  PreparedH18DecisionAudit() = default;
+  protowire::RpcTransaction transaction_;
+  std::string transaction_id_;
+  H18DecisionAuditContext context_;
+  H18AuditPiece piece_{H18AuditPiece::Decision};
+  std::vector<std::uint64_t> attention_path_;
+  static PreparedH18DecisionAudit sign_verified(
+      const H18DecisionAuditContext &, H18AuditPiece, std::span<const std::uint8_t>,
+      const std::array<std::uint8_t, 32> &, const std::vector<std::uint64_t> &);
+  friend std::vector<PreparedH18DecisionAudit> prepare_h18_kev_replay_audit(
+      RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+      const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+      const opoi::KevDecisionTrace &, const H18DecisionAuditContext &,
+      const std::array<std::uint8_t, 32> &request_hash, const std::array<std::uint8_t, 32> &secret,
+      H18AuditPiece, const H18AttentionPhase &);
+  friend PreparedH18DecisionAudit prepare_h18_decision_audit(
+      const H18DecisionAuditContext &, std::span<const std::uint8_t>,
+      const std::array<std::uint8_t, 32> &, RustProofVerifier &);
+  friend class AiResponseTransport;
+};
+
+// Constructs an audit transaction only after independent verification. The
+// scheduler remains responsible for authorization, freshness and durable intent.
+PreparedH18DecisionAudit prepare_h18_decision_audit(
+    const H18DecisionAuditContext &, std::span<const std::uint8_t> unsigned_opening,
+    const std::array<std::uint8_t, 32> &secret, RustProofVerifier &);
+
+
+std::vector<PreparedH18DecisionAudit> prepare_h18_kev_replay_audit(
+    RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
+    const model::SparseMerkleIndex &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &,
+    const std::array<std::uint8_t, 32> &request_hash, const std::array<std::uint8_t, 32> &secret,
+    H18AuditPiece, const H18AttentionPhase &);
+
 
 }
 namespace keryx::nexus::ai {

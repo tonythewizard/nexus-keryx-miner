@@ -94,6 +94,27 @@ int main(){try{
   gated.publish(f);const auto j=*gated.wait_pop();GpuWorkCoordinator owner(gated,0);
   expect(!owner.reserve(MiningLane::Amd,j,pph,1),"Ineligible template admitted");
  }
+ LiveJobQueue era_queue;
+ auto pre_h18 = fields(3);
+ pre_h18.daa_score = h18_activation_daa - 1;
+ era_queue.publish(pre_h18);
+ auto retired_job = *era_queue.wait_pop();
+ GpuWorkCoordinator era_owner(era_queue, 1000);
+ auto retired_ticket = *era_owner.reserve(MiningLane::Amd, retired_job, pph, 1);
+ auto retired_binding = bind_candidate(retired_job, retired_ticket.first_nonce(),
+                                       retired_job.fields.timestamp, pph);
+ auto post_h18 = fields(4);
+ post_h18.daa_score = h18_activation_daa;
+ era_queue.publish(post_h18);
+ auto admitted_job = *era_queue.wait_pop();
+ expect(era_owner.check_candidate(retired_ticket, retired_binding) == WorkGate::Stale,
+        "An old-era winner remained eligible after the H18 transition");
+ expect(!era_owner.reserve(MiningLane::Nvidia, admitted_job, pph, 1),
+        "The other lane admitted H18 work before the old era drained");
+ expect(era_owner.finish(retired_ticket), "The old-era ticket did not drain");
+ auto admitted = era_owner.reserve(MiningLane::Nvidia, admitted_job, pph, 1);
+ expect(admitted && admitted->first_nonce() == 1001, "H18 did not resume after the drain");
+ expect(era_owner.finish(*admitted), "The new-era ticket did not retire");
  GpuWorkCoordinator other_owner(q,0);
  expect(other_owner.check(fresh)==WorkGate::Unknown,"Ticket from another coordinator accepted");
  rejected([&]{c.reserve(static_cast<MiningLane>(8),job,pph,1);},"Unknown GPU lane admitted");

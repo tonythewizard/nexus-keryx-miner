@@ -38,6 +38,8 @@ int nexus_h15_block_task_root(const NexusH15Capture *, uint8_t, const uint8_t *,
 int nexus_h15_open(void *, const NexusH15Api *, const uint8_t *,
                    const uint8_t *, const uint64_t *, size_t, const uint8_t *,
                    size_t, NexusH15Buffer *);
+int nexus_ai_attention_phase_matches(const uint8_t *, size_t, const uint8_t *,
+                                     const uint64_t *, size_t);
 int nexus_h15_encode_capture(void *, NexusH15Buffer *);
 int nexus_h15_decode_capture(const uint8_t *, size_t, void **);
 void nexus_h15_capture_free(void *);

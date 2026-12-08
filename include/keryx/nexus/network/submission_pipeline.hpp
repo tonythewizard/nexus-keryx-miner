@@ -1,4 +1,5 @@
 #pragma once
+#include "keryx/nexus/walk_model_snapshot.hpp"
 #include <functional>
 
 #include "keryx/nexus/network/submit_block_client.hpp"
@@ -16,6 +17,7 @@ struct PomWinner {
   std::uint64_t final_state{};
   std::uint8_t tier{};
   std::string borsh_proof;
+  std::shared_ptr<const WalkModelSnapshot> walk_model{};
 };
 
 // Mirrors the official miner's assemble_pom_block: clone the complete node

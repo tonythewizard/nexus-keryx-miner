@@ -142,7 +142,7 @@ def pool_pipeline_rows(stratum, counters=None):
         ("Validated targets", str(counters.get("targets_satisfied", "N/A"))),
         ("Pool accepted", str(stratum.get("accepted_shares", 0))),
         ("Pool rejected", str(stratum.get("rejected_shares", 0))),
-        ("Stale · included in rejected", str(stratum.get("stale_shares", 0))),
+        ("Pool stale share replies", number(stratum.get("stale_share_replies"), 0)),
         ("Pending share replies", str(stratum.get("pending_shares", 0))),
         ("Block confirmations", "N/A · not reported by pool"),
         ("Active pool", stratum.get("endpoint") or "N/A"),
@@ -611,13 +611,14 @@ class DashboardModel:
                     "pending_shares": int(stratum.get("pending_shares", 0)) if type(stratum.get("pending_shares", 0)) is int else 0,
                     "accepted_shares": int(stratum.get("accepted_shares", 0)) if isinstance(stratum.get("accepted_shares"), int) else 0,
                     "rejected_shares": int(stratum.get("rejected_shares", 0)) if isinstance(stratum.get("rejected_shares"), int) else 0,
+                    "stale_share_replies": stratum.get("stale_share_replies") if type(stratum.get("stale_share_replies")) is int else None,
                     "stale_shares": int(stratum.get("stale_shares", 0)) if isinstance(stratum.get("stale_shares"), int) else 0,
                     "duplicate_shares": int(stratum.get("duplicate_shares", 0)) if isinstance(stratum.get("duplicate_shares"), int) else 0,
                     "blocks_submitted": int(stratum.get("blocks_submitted", 0)) if isinstance(stratum.get("blocks_submitted"), int) else 0,
-                    "pending_shares": int(stratum.get("pending_shares", 0)) if isinstance(stratum.get("pending_shares"), int) else 0,
                     "reconnect_count": int(stratum.get("reconnect_count", 0)) if isinstance(stratum.get("reconnect_count"), int) else 0,
                     "challenges_passed": int(stratum.get("challenges_passed", 0)) if isinstance(stratum.get("challenges_passed"), int) else 0,
                     "active_job_id": str(stratum.get("active_job_id", "")),
+                    "active_daa_score": stratum.get("active_daa_score"),
                     "window_seed": str(stratum.get("window_seed", "")),
                     "task_root": str(stratum.get("task_root", "")),
                     "last_error": str(stratum.get("last_error", "")),
@@ -669,6 +670,10 @@ class DashboardModel:
             "proofs_s": rates["proofs_s_1s"] if fresh and rates["valid_1s"] else None,
             "kernels_s": rates["kernels_s_1s"] if fresh and rates["valid_1s"] else None,
         }
+
+
+def native_ai_activity(state):
+    return {'inference': 'Inference', 'audit_replay': 'Audit replay'}.get(state.get('ai_activity'))
 
 
 def gpu_sample() -> str:
@@ -912,7 +917,7 @@ def _largest_reported_phase(latency, fresh):
 
 
 def important_event(event):
-    return any(key in event for key in ("TARGET", "NONCE=PASS", "SUBMIT_RESULT", "CHAIN_STATUS", "STALE_DISCARD", "STALE_WINNER", "AI_REQUEST_ASSIGNED", "AI_RESPONSE", "CONNECT_FAILED", "WORKER=STOP", "AMD_CANDIDATE", "LIVE_VULKAN", "POM_V5"))
+    return any(key in event for key in ("TARGET", "NONCE=PASS", "SUBMIT_RESULT", "CHAIN_STATUS", "STALE_DISCARD", "STALE_WINNER", "STALE_PROOF", "AI_REQUEST_ASSIGNED", "AI_RESPONSE", "CONNECT_FAILED", "WORKER=STOP", "AMD_CANDIDATE", "LIVE_VULKAN", "POM_V5"))
 
 
 def event_summary(obj):
@@ -1136,15 +1141,16 @@ def build_matrix_frame(height, width, model, gpu, child_status, tab, log_filter=
     pool_conn = (st.get('state', 'SOLO_GRPC') + (f" ({st.get('ping_ms', 0):.1f} ms)" if st.get('connected') else "")) if is_pool else (sync + " · SOLO gRPC")
     mining_rows = [("Mining mode", f"POOL ({active_pool_name})" if is_pool else "SOLO (gRPC)"),
                    ("Connection / ping", pool_conn),
-                   ("Pool diff / shares", f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {st.get('stale_shares', 0)} stale" if is_pool else "N/A (SOLO)"),
+                   ("Pool diff / shares", f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {number(st.get('stale_share_replies'), 0)} pool stale" if is_pool else "N/A (SOLO)"),
                    ("Active pool", f"{active_pool_name} ({st.get('endpoint') or mm.get('pool_url') or 'N/A'})" if is_pool else "127.0.0.1:22110 (keryxd SOLO)"),
                    ("Pool last error", st.get('last_error') or "NONE" if is_pool else "NONE"),
                    ("Mining", mining), ("Network / node", model.network.upper() + " / " + sync),
                    ("DAA / job", model.daa + " / " + model.last_job),
-                   ("GPU activity", state.get("gpu_activity", "N/A")),
+                   ("GPU activity", native_ai_activity(state) or state.get("gpu_activity", "N/A")),
                    ("Completed / eligible", number(counters.get("gpu_work_units_completed"), 0) + " / " + number(counters.get("eligible_attempts"), 0)),
                    ("Kernels / s (" + chosen + ")", number(rate("kernels_s", chosen))),
                    ("Full proofs / Rust", f"{seen(counters.get('proofs_completed'))} / {seen(counters.get('proofs_rust_verified'))}"),
+                   ("Proofs discarded before submission", seen(counters.get("proofs_stale"))),
                    ("Job invalidations", number(native.get("scheduler", {}).get("job_invalidations"), 0)),
                    ("Gather · last witness", ms("gguf_gather_wall")), ("Merkle · last witness", ms("merkle_wall")),
                    ("Rust · last measured", ms("rust_verify")), ("Template wait", ms("template_wait"))]
@@ -1229,7 +1235,7 @@ def build_matrix_frame(height, width, model, gpu, child_status, tab, log_filter=
         service_span = number(m['service_ms']) + ' ms' if m['service_ms'] is not None else 'No measured interval reported'
         if m.get('service_source') == 'NATIVE_SAMPLED':
             service_span = f"~{m['service_ms']/1000:.2f} s · ±{m['service_uncertainty_ms']/1000:.2f} s sampling"
-        rows = [("Model", "Qwen3.5-9B · official GGUF"), ("Service readiness", model.ai_service), ("Inference", state.get("inference", model.inference)),
+        rows = [("Model", "Kev-4B · H18 Tier 0"), ("Service readiness", model.ai_service), ("Inference", state.get("inference", model.inference)),
                 ("Session · received / assigned", f"{seen(m['requests_received'])} / {seen(m['requests_assigned'])}"),
                 ("Session · sent / confirmed", f"{seen(m['responses_sent'])} / {seen(m['responses_confirmed'])}"),
                 ("Explorer · payout served", seen(external.get('served'))), ("Explorer · payout answered", seen(external.get('answered'))),
@@ -1410,12 +1416,14 @@ def build_matrix_frame(height, width, model, gpu, child_status, tab, log_filter=
                 bal_val = "0,00000000 KRX · Pending first payout"
                 bal_source = "Pool rewards accrue on pool dashboard"
 
+            from nexus_mining_mode import pool_trace_status
+
             pool_rows = [
                 ("Mining mode", "POOL (Stratum v4 Sovereign Worker)"),
                 ("Selected pool", f"{pool_name} · {endpoint}"),
                 ("Connection status", f"{state_str} · Ping {ping_text}"),
                 ("Pool telemetry", stratum.get("pool_telemetry_state", "N/A")),
-                ("Pool AI service", "Verified" if stratum.get("pool_trace_ready") else "Not qualified"),
+                ("Pool AI service", pool_trace_status(stratum)),
                 ("Pool escrow access", "Operator approval required for Nexus" if active_pool_id == "keryxpool" else "Pool policy; qualification not assessed"),
                 ("Current difficulty", diff_text),
                 ("Submitted shares", shares_text),

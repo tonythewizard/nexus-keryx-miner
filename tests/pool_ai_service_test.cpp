@@ -1,6 +1,9 @@
+#include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/pool_ai_service.hpp"
 #include "keryx/nexus/stratum_v4_client.hpp"
+#include <chrono>
 #include <fstream>
+#include <random>
 #include <google/protobuf/struct.pb.h>
 #include <google/protobuf/util/json_util.h>
 #include <iostream>
@@ -31,8 +34,11 @@ std::vector<std::string> answer_key(const std::string &s) {
 int main(int argc, char **argv) {
   try {
     check(argc == 2, "private test root required");
-    std::filesystem::path root = argv[1];
-    root = std::filesystem::absolute(root);
+    // The corruption case leaves its record intact. Give each run new storage
+    // while keeping the same directory across the simulated worker restarts.
+    const auto run_tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::absolute(argv[1]) /
+        ("run-" + std::to_string(run_tick) + "-" + std::to_string(std::random_device{}()));
     auto model = stratum::parse_hash32_hex(std::string(64, '3'));
     std::string request(64, '1'), response(64, '2'), seed(64, '4');
     const auto wire =
@@ -42,7 +48,7 @@ int main(int argc, char **argv) {
         "\"prompt_len\":3,\"chain\":true,\"attention\":true}}]}";
     unsigned inferences = 0, openings = 0;
     auto infer = [&](std::string_view prompt, std::uint32_t tokens,
-                     const auto &) {
+                     const auto &, std::uint32_t) {
       ++inferences;
       check(prompt == std::string_view("a\0b", 3) && tokens == 16,
             "NUL prompt changed");
@@ -87,6 +93,36 @@ int main(int argc, char **argv) {
     auto opening = "{\"method\":\"mining.ai_opening\",\"params\":[\"" +
                    request + "\",\"" + response + "\",\"" + seed +
                    "\",[],\"\"]}";
+    {
+      std::vector<unsigned> passes;
+      bool pending = false;
+      ai::PoolAiService service(root, model, infer,
+          [&](auto, const auto &, const auto &, const auto &, auto, auto) {
+            for (unsigned pass = 0; pass < 3; ++pass) {
+              try {
+                ai::OpeningReplayBoundary::checkpoint();
+              } catch (const ai::OpeningReplayYielded &) {
+                // Model the Rust replay bridge translating a C++ yield to a failed callback.
+                pending = false;
+                throw std::runtime_error("replay callback interrupted");
+              }
+              passes.push_back(pass);
+              if (pass == 0 && passes.size() == 1) pending = true;
+            }
+            return std::vector<std::uint8_t>{0xb0, 0};
+          });
+      bool yielded = false;
+      try {
+        service.handle("pool-A", "synthetic", opening, 0, [&] { return pending; });
+      } catch (const ai::OpeningReplayYielded &) {
+        yielded = true;
+      }
+      check(yielded && passes == std::vector<unsigned>{0}, "opening crossed a requested yield");
+      check(answer_key(service.handle("pool-A", "synthetic", wire)) == answer_key(first),
+            "live answer could not use the dispatcher while replay was yielded");
+      service.handle("pool-A", "synthetic", opening, 0, [&] { return pending; });
+      check(passes == std::vector<unsigned>{0, 0, 1, 2}, "opening did not restart from pass zero");
+    }
     auto good = parse(restarted.handle("pool-A", "synthetic", opening));
     check(good.fields()
                   .at("params")
@@ -136,6 +172,26 @@ int main(int argc, char **argv) {
       refused = true;
     }
     check(refused && inferences == 1, "conflicting prompt was accepted");
+    const auto test_refusal = [&](std::string invalid_wire, std::uint64_t daa) {
+      bool blocked = false;
+      try {
+        restarted.handle("pool-A", "synthetic", invalid_wire, daa);
+      } catch (const std::exception &) {
+        blocked = true;
+      }
+      check(blocked && inferences == 1, "ineligible request reached inference or stored answer");
+    };
+    const auto v5 = consensus::pom_v5_activation_daa;
+    for (const auto &[field, replacement] : {
+             std::pair{R"("chain":true)", R"("chain":false)"},
+             std::pair{R"("attention":true)", R"("attention":false)"},
+             std::pair{R"("tier":0)", R"("tier":1)"}}) {
+      auto invalid_wire = wire;
+      invalid_wire.replace(invalid_wire.find(field), std::string_view(field).size(), replacement);
+      test_refusal(std::move(invalid_wire), v5);
+    }
+    test_refusal(wire.substr(0, wire.find(R"(,{"trace")")) + "]}", v5);
+    test_refusal(wire, consensus::h18_activation_daa);
     auto compressed_bound = wire;
     compressed_bound.replace(compressed_bound.find("\"prompt_len\":3"), 14,
                              "\"prompt_len\":2");
@@ -208,9 +264,9 @@ int main(int argc, char **argv) {
                             "stratum+ssl://nodvexa.eu:5555",
                             "stratum+ssl://krx.cryo-pool.com:5555"}) {
       unsigned generated=0;
-      const auto large_infer=[&](auto prompt,auto tokens,const auto &hash) {
+      const auto large_infer=[&](auto prompt,auto tokens,const auto &hash, auto prompt_len) {
         ++generated;
-        auto capture=infer(prompt,tokens,hash);
+        auto capture=infer(prompt,tokens,hash,prompt_len);
         capture.record.resize((64U<<20)+1,0x5a);
         return capture;
       };
@@ -273,7 +329,9 @@ int main(int argc, char **argv) {
           "\"prompt_len\":" + std::to_string(text.size()) + ",\"chain\":true,\"attention\":true}}]}";
 
       bool comp_infer_called = false;
-      auto comp_infer = [&](std::string_view prompt, std::uint32_t tokens, const auto &) {
+      std::size_t expected_prompt_len = text.size();
+      auto comp_infer = [&](std::string_view prompt, std::uint32_t tokens, const auto &, std::uint32_t prompt_len) {
+        check(prompt_len == expected_prompt_len, "original opened length lost");
         comp_infer_called = true;
         check(prompt == text, "compressed prompt did not inflate to original text");
         check(tokens == 16, "tokens mismatch");
@@ -289,6 +347,13 @@ int main(int argc, char **argv) {
       auto comp_res = comp_svc.handle("pool-A", "synthetic", comp_wire);
       check(comp_infer_called, "compressed prompt infer was not called");
       check(!comp_res.empty(), "empty compressed response");
+      auto implicit_wire = comp_wire;
+      const auto field = "\"prompt_len\":" + std::to_string(text.size()) + ",";
+      implicit_wire.erase(implicit_wire.find(field), field.size());
+      expected_prompt_len = comp.size();
+      comp_infer_called = false;
+      comp_svc.handle("pool-A", "implicit-length-worker", implicit_wire);
+      check(comp_infer_called, "missing prompt_len did not reach inference");
     }
     std::cout << "POOL_AI_SERVICE=PASS nul_exact=true durable_restart=true "
                  "interrupted_publication_recovered=true "
