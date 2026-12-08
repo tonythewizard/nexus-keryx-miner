@@ -1185,7 +1185,6 @@ int main(int argc,char **argv) {
 #endif
       scfg.declared_model_id_hex = hex(active_model.data(), active_model.size());
       stratum_client = std::make_unique<stratum::StratumV4Client>(std::move(scfg));
-      stratum_client->start();
       gpu_ownership.set_busy_callback([client = stratum_client.get()](bool busy) {
         if (client) client->set_ai_inference_busy(busy);
       });
@@ -1358,6 +1357,78 @@ int main(int argc,char **argv) {
     });
     std::unique_ptr<ai::H15AuditClient> pool_h15;
     std::unique_ptr<ai::PoolAiService> pool_ai;
+    if (stratum_client && native_h18_route && ai_responses_enabled) {
+      const auto manifest = std::make_shared<const std::vector<std::uint8_t>>(
+          ai::load_h18_kev_manifest(fs::path(NEXUS_SOURCE_ROOT) /
+              "ai-response-bridge/assets/trace-manifests/attn-h18-tier0.bin"));
+      const auto layout = std::make_shared<const std::vector<std::uint8_t>>(
+          rust_verifier.kev_manifest_plan(*manifest));
+      const auto run_kev = [&, manifest, layout](NativePomTelemetry::AiActivity activity, auto work) {
+#ifdef NEXUS_ENABLE_SECONDARY_VULKAN
+        SecondaryLanePause pause(secondary_lane.get());
+#endif
+        return gpu_ownership.run_opoi([&] {
+          note_ai_gpu_pause();
+          resident.reset();
+          engine.reset();
+        }, [&] {
+          NativePomTelemetry::ScopedAiActivity active(telemetry, activity);
+          shared_runtime->configure_kev(*manifest, *layout, 2048);
+          return work();
+        }, [&] { shared_runtime->use_task_context(); });
+      };
+      ai::PoolAiService::H18Callbacks callbacks;
+      callbacks.infer = [&, run_kev](std::string_view prompt, const Hash &request, std::uint32_t) {
+        const auto plan = [&] {
+          std::lock_guard lock(rust_verifier_mutex);
+          return rust_verifier.render_decision(request, {
+              reinterpret_cast<const std::uint8_t *>(prompt.data()), prompt.size()});
+        }();
+        return run_kev(NativePomTelemetry::AiActivity::Inference, [&] {
+          return shared_runtime->trace_kev_plan(plan);
+        });
+      };
+      callbacks.open = [&, run_kev, manifest](const opoi::KevDecisionTrace &capture,
+          const ai::H18DecisionAuditContext &context, const Hash &request,
+          std::span<const std::uint64_t> path, std::span<const std::uint8_t> previous) {
+        return run_kev(NativePomTelemetry::AiActivity::AuditReplay, [&] {
+          std::lock_guard lock(rust_verifier_mutex);
+          auto &runtime = *shared_runtime;
+          ai::H18AttentionPhase attention;
+          attention.path.assign(path.begin(), path.end());
+          attention.parent_partials.assign(previous.begin(), previous.end());
+          attention.derive_pool_parent_root = !path.empty();
+          const auto build_attention = [&] {
+            ai::OpeningReplayBoundary::checkpoint();
+            return ai::build_h18_kev_attention(
+                rust_verifier, runtime, gguf, merkle, *manifest, capture, context, attention);
+          };
+          std::vector<std::vector<std::uint8_t>> pieces;
+          if (!path.empty()) {
+            pieces.push_back(build_attention());
+            return pieces;
+          }
+          ai::OpeningReplayBoundary::checkpoint();
+          pieces = ai::build_h18_kev_trace(
+              rust_verifier, runtime, gguf, merkle, *manifest, capture, context, request);
+          pieces.push_back(build_attention());
+          ai::OpeningReplayBoundary::checkpoint();
+          pieces.push_back(ai::build_h18_kev_recurrent(
+              rust_verifier, runtime, gguf, merkle, *manifest, capture, context));
+          ai::OpeningReplayBoundary::checkpoint();
+          pieces.push_back(ai::build_h18_kev_pool_decision(rust_verifier, *manifest, capture, context));
+          ai::OpeningReplayBoundary::checkpoint();
+          pieces.push_back(ai::build_h18_kev_residual(
+              rust_verifier, runtime, gguf, merkle, *manifest, capture, context));
+          return pieces;
+        });
+      };
+      pool_ai = std::make_unique<ai::PoolAiService>(developer_data_root()/"state"/"pool-ai"/"records",
+          active_model, ai::PoolAiService::Infer{}, ai::PoolAiService::Open{}, std::move(callbacks));
+      pool_ai->self_test_h18();
+      stratum_client->qualify_pool_ai();
+      std::cout << "POOL_AI_ROUTE=QUALIFIED era=H18 tier=0 abi=16\n" << std::flush;
+    }
     if(pool_mode&&stratum_client&&native_h15_route&&ai_responses_enabled&&shared_runtime->supports_length_aware_tracing()) {
       pool_h15=std::make_unique<ai::H15AuditClient>(*shared_runtime,gguf,merkle,
           developer_data_root()/"state"/"pool-ai"/"engine",escrow_secret,endpoint,active_model,true);
@@ -1393,6 +1464,7 @@ int main(int argc,char **argv) {
       stratum_client->qualify_pool_ai();
       std::cout<<"POOL_AI_ROUTE=QUALIFIED native=true sized_prompt=true verified_seeds=2 durable_capture_before_send=true\n"<<std::flush;
     }
+    if (stratum_client) stratum_client->start();
     std::atomic_bool ai_queue_overflow{false};
     std::atomic_uint64_t ai_current_daa{service_rpc.providers_virtual_daa};
     const auto canonical_request_admission=[&](std::string_view id) {
@@ -2197,7 +2269,8 @@ int main(int argc,char **argv) {
             auto result = pool_ai->handle(message->scope, pool_worker, message->wire, message->job_daa,
                 [&] { return stratum_client->pool_ai_replay_yield_requested(); });
             stratum_client->finish_pool_ai_replay(*message, false);
-            const bool sent=stratum_client->submit_pool_ai_result(message->scope,result,message->job_daa);
+            const bool sent=stratum_client->submit_pool_ai_result(
+                message->scope, result, message->job_daa, message->connection_epoch);
             std::cout<<"POOL_AI_RESULT sent="<<(sent?"true":"false")<<" scope_bound=true pool_signing_required=true\n"<<std::flush;
           } catch (const ai::OpeningReplayYielded &) {
             stratum_client->finish_pool_ai_replay(*message, true);
@@ -2235,15 +2308,16 @@ int main(int argc,char **argv) {
         if(h15_audits->restoring()){h15_restore_pause_observed=true;telemetry.set_state("PAUSED","IDLE","H15_CHAIN_RESTORE",submit_enabled?"ARMED":"DISABLED");std::this_thread::sleep_for(std::chrono::milliseconds(20));continue;}
         if(h15_restore_pause_observed){telemetry.h15_restore_finished();h15_restore_pause_observed=false;}
       }
-      // All AI/recovery/chain work above remains live while only PoM is degraded.
-      if(!tier_policy.assignment(gpu_uuid) || !pom_admission.due(PomAdmissionBackoff::Clock::now())) {
-        telemetry.set_state("DEGRADED_NO_VRAM","IDLE","POM_VRAM_ADMISSION_DENIED",submit_enabled?"ARMED":"DISABLED");
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;
-      }
       if (pool_mode && stratum_client) {
         if (auto challenge = stratum_client->take_pending_challenge()) {
           std::string answer;
-          const auto parsed_challenge = opoi::parse_challenge(challenge->model_id_hex + ":" + challenge->nonce_hex);
+          const auto challenge_model = parse_hash32(challenge->model_id_hex);
+          if (is_kev_model || challenge_model != official_model || !shared_runtime) {
+            (void)stratum_client->submit_challenge_response(challenge->model_id_hex, challenge->nonce_hex, "");
+            continue;
+          }
+          const opoi::Challenge parsed_challenge{
+              challenge_model, challenge->model_id_hex, challenge->nonce_hex};
           telemetry.set_gpu_activity("PAUSED_FOR_OPOI");
           telemetry.set_state("PAUSED", "RUNNING", "OPOI_CHALLENGE", submit_enabled ? "ARMED" : "DISABLED");
           (void)gpu_ownership.run_opoi(
@@ -2271,6 +2345,13 @@ int main(int argc,char **argv) {
           telemetry.set_gpu_activity("WAITING_TEMPLATE");
           continue;
         }
+      }
+      // All AI/recovery/chain work above remains live while only PoM is degraded.
+      if(!tier_policy.assignment(gpu_uuid) || !pom_admission.due(PomAdmissionBackoff::Clock::now())) {
+        telemetry.set_state("DEGRADED_NO_VRAM","IDLE","POM_VRAM_ADMISSION_DENIED",submit_enabled?"ARMED":"DISABLED");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;
+      }
+      if (pool_mode && stratum_client) {
         const bool need_fetch_job = !cached_pool_job || pool_nonce_exhausted ||
                                     stratum_client->current_generation() != last_pool_generation;
         if (need_fetch_job) {
@@ -2306,11 +2387,21 @@ int main(int argc,char **argv) {
           last_pool_generation = pool_job.generation;
         }
         advance_daa(ai_current_daa, pool_job.header.daa_score);
+        if (pool_job.header.daa_score >= consensus::block_task_activation_daa &&
+            h18_active(pool_job.daa_score) && pool_job.has_window_seed && !pool_job.has_task_root) {
+          std::cerr << "STRATUM_V4_WINDOW_TRACE=UNSUPPORTED era=H18 reason=missing_task_root\n";
+          pool_nonce_exhausted = true;
+          continue;
+        }
         try {
           const auto preparation_start_ns = monotonic_ns();
           const auto anchor = official_tier_anchor(pool_job.header.daa_score, pool_job.header.pom_tier);
-          if (anchor.root != active_root || anchor.chunks != gguf.chunk_count())
-            throw std::runtime_error("Stratum job DAA/tier selects a different installed model");
+          if (anchor.root != active_root || anchor.chunks != gguf.chunk_count()) {
+            std::cerr << "LIVE_POOL_JOB_SKIPPED reason=model_lineup_mismatch generation="
+                      << pool_job.generation << "\n";
+            pool_nonce_exhausted = true;
+            continue;
+          }
           if (pool_job.header.daa_score >= consensus::block_task_activation_daa &&
               pool_job.has_window_seed && !pool_job.has_task_root) {
             if (!shared_runtime)

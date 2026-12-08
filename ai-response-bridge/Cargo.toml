@@ -11,6 +11,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 keryx-inference = { path = "../vendor/keryx-inference-v057/inference" }
 keryx-verifiable-inference = { path = "../vendor/keryx-verifiable-inference" }
+base64 = "0.13"
 blake2b_simd = "1"
 blake3 = "1"
 borsh = { version = "1", features = ["derive"] }

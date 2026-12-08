@@ -21,6 +21,7 @@ pub mod trace_audit_store;
 pub mod h15_producer;
 pub mod h15_bridge;
 pub mod h15_service;
+mod pool_h18;
 #[cfg(test)]
 mod pom_v5_reference;
 #[cfg(test)]

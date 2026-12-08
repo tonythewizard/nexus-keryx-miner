@@ -1,9 +1,11 @@
 #include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/json_integer_wire.hpp"
+#include "keryx/nexus/h15_bridge.h"
 #include "keryx/nexus/pool_ai_service.hpp"
 #include "keryx/nexus/platform/io.hpp"
 #include "keryx/nexus/stratum_v4_client.hpp"
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -24,8 +26,32 @@ using Obj = google::protobuf::Struct;
 using Val = google::protobuf::Value;
 using List = google::protobuf::ListValue;
 using Hash = PoolAiService::Hash;
-constexpr std::size_t max_prompt = 1U << 20, max_record = 514U << 20,
-                      max_file = max_record + (6U << 20);
+constexpr std::size_t max_prompt = 1U << 20, max_record = 514U << 20;
+constexpr std::size_t kev_leaves = 563, kev_sequence = 2304, kev_positions = 32768;
+constexpr std::size_t max_kev_record =
+    8 + kev_positions * (8 + 32 * kev_leaves) + kev_sequence * 32 + 2045 + 256 * 2048;
+constexpr std::size_t max_file = max_kev_record + (6U << 20);
+// Each proof leaves room for the pool's seed wrapper. Two chain draws may
+// split in two and the prefix may occupy another piece.
+constexpr std::size_t max_kev_piece = (112U << 10) - 33, max_kev_pieces = 9;
+
+extern "C" {
+int nexus_ai_pool_kev_check_opening(const char *, std::size_t);
+int nexus_ai_pool_kev_prompt(const char *, std::size_t, std::uint32_t *, NexusH15Buffer *);
+int nexus_ai_pool_kev_commit(std::uint32_t, std::uint32_t, const std::int32_t *,
+                            const std::uint32_t *, const std::uint8_t *, std::size_t,
+                            const std::uint8_t *, std::size_t, const std::uint8_t *,
+                            std::size_t, std::uint8_t *);
+int nexus_ai_wrap_kev_answer(const std::uint8_t *, std::size_t, const std::uint8_t *,
+                             std::size_t, std::uint8_t *, std::size_t *);
+int nexus_ai_pool_kev_opening(const NexusH15Buffer *, std::size_t, const std::uint8_t *,
+                              const std::uint8_t *, const std::uint64_t *, std::size_t, const std::uint8_t *,
+                              std::size_t, NexusH15Buffer *);
+}
+struct OwnedBuffer {
+  NexusH15Buffer buffer{};
+  ~OwnedBuffer() { nexus_h15_buffer_free(buffer); }
+};
 void need(bool b, const char *s) {
   if (!b)
     throw std::runtime_error(s);
@@ -305,10 +331,12 @@ void publish(const std::filesystem::path &p, std::span<const std::uint8_t> b) {
 struct Stored {
   Obj meta;
   std::vector<std::uint8_t> capture;
+  bool h18{};
 };
 Stored unpack(std::span<const std::uint8_t> b) {
-  need(b.size() >= 44 && std::memcmp(b.data(), "NXPAL001", 8) == 0,
-       "Pool trace record magic");
+  need(b.size() >= 44, "Pool trace record size");
+  const bool h18 = std::memcmp(b.data(), "NXPAL002", 8) == 0;
+  need(h18 || std::memcmp(b.data(), "NXPAL001", 8) == 0, "Pool trace record magic");
   std::uint32_t n{};
   for (unsigned i = 0; i < 4; ++i)
     n |= std::uint32_t(b[8 + i]) << (8 * i);
@@ -319,8 +347,10 @@ Stored unpack(std::span<const std::uint8_t> b) {
   Stored s;
   s.meta =
       parse(std::string_view(reinterpret_cast<const char *>(b.data() + 12), n));
+  s.h18 = h18;
+  need(b.size() - 44 - n <= (h18 ? max_kev_record : max_record),
+       "Pool trace capture bound");
   s.capture.assign(b.begin() + 12 + n, b.end() - 32);
-  need(s.capture.size() <= max_record, "Pool trace capture bound");
   return s;
 }
 void sync_parent(const std::filesystem::path &p) {
@@ -356,9 +386,11 @@ durable_read(const std::filesystem::path &p) {
 }
 void save(const std::filesystem::path &p, const Stored &s) {
   auto meta = json(s.meta);
-  need(meta.size() <= 4U << 20 && s.capture.size() <= max_record,
+  need(meta.size() <= 4U << 20 && s.capture.size() <= (s.h18 ? max_kev_record : max_record),
        "Pool trace storage bounds");
   std::vector<std::uint8_t> b{'N', 'X', 'P', 'A', 'L', '0', '0', '1'};
+  b.back() = s.h18 ? '2' : '1';
+  b.reserve(44 + meta.size() + s.capture.size());
   for (unsigned i = 0; i < 4; ++i)
     b.push_back(static_cast<std::uint8_t>(meta.size() >> (8 * i)));
   b.insert(b.end(), meta.begin(), meta.end());
@@ -367,10 +399,14 @@ void save(const std::filesystem::path &p, const Stored &s) {
   b.insert(b.end(), d.begin(), d.end());
   publish(p, b);
 }
-std::string frame(std::string_view method, List args) {
+std::string frame(std::string_view method, List args, bool h18 = false) {
   Obj o;
   (*o.mutable_fields())["method"] = value(method);
   (*o.mutable_fields())["params"] = value(std::move(args));
+  if (h18) {
+    (*o.mutable_fields())["jsonrpc"] = value("2.0");
+    (*o.mutable_fields())["error"].set_null_value(google::protobuf::NULL_VALUE);
+  }
   return json(o);
 }
 std::string custody_scope(std::string_view scope) {
@@ -400,13 +436,283 @@ std::uint64_t now() {
              std::chrono::system_clock::now().time_since_epoch())
       .count();
 }
+void check_retention(const std::filesystem::path &dir) {
+  std::size_t count = 0;
+  std::uintmax_t total = 0;
+  for (auto &entry : std::filesystem::directory_iterator(dir))
+    if (entry.path().extension() == ".trace") {
+      const auto status = entry.symlink_status();
+      need(std::filesystem::is_regular_file(status),
+           "Pool trace inventory contains a nonregular file");
+      if (std::filesystem::file_time_type::clock::now() -
+              entry.last_write_time() >
+          std::chrono::hours(48)) {
+        const auto archive = dir / "archive";
+        private_directory(archive);
+        std::filesystem::rename(entry.path(),
+                                archive / entry.path().filename());
+        auto response = entry.path();
+        response.replace_extension(".response");
+        if (std::filesystem::exists(response))
+          std::filesystem::rename(response, archive / response.filename());
+        sync_parent(archive / "record");
+        sync_parent(entry.path());
+      } else {
+        ++count;
+        total += entry.file_size();
+      }
+    }
+  need(count < 2048 && total < (4ULL << 30),
+       "Pool trace retention capacity reached");
+}
+
+std::optional<std::vector<std::uint8_t>> retained_request(const std::filesystem::path &path) {
+  auto bytes = durable_read(path);
+  const auto archive = path.parent_path() / "archive";
+  if (!bytes && std::filesystem::exists(archive)) {
+    private_directory(archive);
+    bytes = durable_read(archive / path.filename());
+  }
+  return bytes;
+}
+
+std::uint32_t take_word(std::span<const std::uint8_t> &data) {
+  need(data.size() >= 4, "Truncated Kev-4B capture");
+  std::uint32_t word = 0;
+  for (unsigned i = 0; i < 4; ++i)
+    word |= std::uint32_t(data[i]) << (8 * i);
+  data = data.subspan(4);
+  return word;
+}
+
+void put_word(std::vector<std::uint8_t> &data, std::uint32_t word) {
+  for (unsigned i = 0; i < 4; ++i)
+    data.push_back(static_cast<std::uint8_t>(word >> (8 * i)));
+}
+
+std::size_t kev_record_size(std::size_t positions, std::size_t options) {
+  return 8 + 5 + options * 8 + positions * (8 + 32 * kev_leaves) +
+         kev_sequence * 32 + (options + 1) * 2048;
+}
+
+std::array<std::uint8_t, 73> kev_commitment(const opoi::KevDecisionTrace &capture,
+                                             std::uint32_t prompt_len) {
+  const auto &p = capture.prompt;
+  const auto n = p.prompt_positions;
+  need(n >= 2 && n <= kev_positions &&
+           p.tokens.size() == n && p.ubatch.size() == n &&
+           p.leaves.size() == n * kev_leaves && p.sequence_roots &&
+           p.sequence_roots->size() == kev_sequence, "Incomplete Kev-4B trace");
+  need(capture.answer.size() >= 13 && capture.answer.size() <= 2045,
+       "Invalid Kev-4B decision size");
+  const std::size_t options = capture.answer[4];
+  need(capture.answer.size() == 5 + options * 8 &&
+           capture.positions.size() == options + 1 &&
+           capture.head_rows.size() == options + 1 &&
+           capture.positions.back() == n - 1 && p.tokens.back() == 248062,
+       "Invalid Kev-4B decision geometry");
+  auto markers = std::span(capture.answer).subspan(5, options * 4);
+  auto scores = std::span(capture.answer).subspan(5 + options * 4);
+  for (const auto &row : capture.head_rows)
+    need(std::all_of(row.begin(), row.end(), [](float x) { return std::isfinite(x); }),
+         "Non-finite Kev-4B decision row");
+  for (std::size_t i = 0; i < options; ++i) {
+    const auto marker = take_word(markers);
+    need(marker < n - 1 && marker == capture.positions[i] && p.tokens[marker] == 248050,
+         "Invalid Kev-4B marker");
+    double sum = 0;
+    for (std::size_t j = 0; j < 256; ++j)
+      sum += static_cast<double>(capture.head_rows.back()[j]) * capture.head_rows[i][256 + j];
+    need(std::bit_cast<std::uint32_t>(static_cast<float>(sum / 16)) == take_word(scores),
+         "Kev-4B score differs from captured rows");
+  }
+  need(std::count(p.tokens.begin(), p.tokens.end(), 248050) == static_cast<std::ptrdiff_t>(options),
+       "Invalid Kev-4B marker token count");
+  std::array<std::uint8_t, 73> result{};
+  need(nexus_ai_pool_kev_commit(n, prompt_len, p.tokens.data(), p.ubatch.data(),
+                              p.leaves.front().data(), p.leaves.size() * sizeof(Hash),
+                              p.sequence_roots->front().data(), p.sequence_roots->size() * sizeof(Hash),
+                              capture.answer.data(), capture.answer.size(), result.data()) == 0,
+       "Kev-4B trace commitment failed");
+  return result;
+}
+
+std::vector<std::uint8_t> pack_kev(const opoi::KevDecisionTrace &capture) {
+  const auto &p = capture.prompt;
+  std::vector<std::uint8_t> out;
+  out.reserve(kev_record_size(p.prompt_positions, capture.answer[4]));
+  put_word(out, p.prompt_positions);
+  put_word(out, static_cast<std::uint32_t>(capture.answer.size()));
+  out.insert(out.end(), capture.answer.begin(), capture.answer.end());
+  for (const auto token : p.tokens)
+    put_word(out, static_cast<std::uint32_t>(token));
+  for (const auto batch : p.ubatch)
+    put_word(out, batch);
+  const auto put_hashes = [&](std::span<const Hash> hashes) {
+    const auto *first = reinterpret_cast<const std::uint8_t *>(hashes.data());
+    out.insert(out.end(), first, first + hashes.size_bytes());
+  };
+  put_hashes(p.leaves);
+  put_hashes(*p.sequence_roots);
+  for (const auto &row : capture.head_rows)
+    for (const auto x : row)
+      put_word(out, std::bit_cast<std::uint32_t>(x));
+  return out;
+}
+
+opoi::KevDecisionTrace unpack_kev(std::span<const std::uint8_t> data) {
+  const auto size = data.size();
+  opoi::KevDecisionTrace capture;
+  auto &p = capture.prompt;
+  const auto n = take_word(data);
+  const auto answer_len = take_word(data);
+  need(n >= 2 && n <= kev_positions && answer_len >= 13 && answer_len <= 2045 &&
+           answer_len <= data.size(), "Invalid Kev-4B record geometry");
+  const std::size_t options = data[4];
+  need(answer_len == 5 + options * 8 && size == kev_record_size(n, options),
+       "Invalid Kev-4B record length");
+  p.prompt_positions = n;
+  capture.answer.assign(data.begin(), data.begin() + answer_len);
+  auto markers = data.subspan(5, options * 4);
+  for (std::size_t i = 0; i < options; ++i)
+    capture.positions.push_back(take_word(markers));
+  capture.positions.push_back(n - 1);
+  data = data.subspan(answer_len);
+  p.tokens.resize(n);
+  for (auto &token : p.tokens)
+    token = std::bit_cast<std::int32_t>(take_word(data));
+  p.ubatch.resize(n);
+  for (auto &batch : p.ubatch)
+    batch = take_word(data);
+  const auto get_hashes = [&](std::span<Hash> hashes) {
+    std::memcpy(hashes.data(), data.data(), hashes.size_bytes());
+    data = data.subspan(hashes.size_bytes());
+  };
+  p.leaves.resize(n * kev_leaves);
+  get_hashes(p.leaves);
+  p.sequence_roots.emplace(kev_sequence);
+  get_hashes(*p.sequence_roots);
+  capture.head_rows.resize(options + 1);
+  for (auto &row : capture.head_rows)
+    for (auto &x : row)
+      x = std::bit_cast<float>(take_word(data));
+  return capture;
+}
+
+std::string handle_kev_request(const std::filesystem::path &dir, const Hash &model,
+                               const PoolAiService::H18Callbacks &callbacks,
+                               std::string_view worker, std::string_view wire,
+                               const google::protobuf::RepeatedPtrField<Val> &v,
+                               std::uint64_t daa) {
+  need(model == kev_4b_model_id, "Pool AI H18 Tier 0 model not served");
+  OwnedBuffer decoded;
+  std::uint32_t prompt_len{};
+  need(nexus_ai_pool_kev_prompt(wire.data(), wire.size(), &prompt_len, &decoded.buffer) == 0,
+       "Invalid H18 pool request");
+  const auto request = hash(v[2]);
+  need(hash(v[3]) == model && decoded.buffer.length != 0, "Invalid H18 model or prompt");
+  const std::string_view prompt(reinterpret_cast<const char *>(decoded.buffer.data), decoded.buffer.length);
+  const auto fingerprint = hex(digest(hex(hash(v[1])) + hex(model) + ":" +
+                                      std::to_string(prompt_len) + ":" + hex(digest(text(v[4])))));
+  const auto path = dir / (hex(request) + ".trace");
+  Stored stored;
+  if (auto bytes = retained_request(path)) {
+    stored = unpack(*bytes);
+    need(stored.h18 && text(at(stored.meta, "fingerprint")) == fingerprint,
+         "Pool AI conflicting duplicate request");
+  } else {
+    need(bool(callbacks.infer) && bool(callbacks.open), "H18 decision callbacks missing");
+    check_retention(dir);
+    auto capture = callbacks.infer(prompt, request, prompt_len);
+    const auto commitment = kev_commitment(capture, prompt_len);
+    std::array<std::uint8_t, 2053> body{};
+    auto size = body.size();
+    need(nexus_ai_wrap_kev_answer(capture.answer.data(), capture.answer.size(),
+                                commitment.data(), commitment.size(), body.data(), &size) == 0,
+         "Kev-4B decision body failed verification");
+    auto &fields = *stored.meta.mutable_fields();
+    fields["fingerprint"] = value(fingerprint);
+    fields["created_s"] = value(std::to_string(now()));
+    fields["job_daa"] = value(std::to_string(daa));
+    fields["prompt_len"] = value(std::to_string(prompt_len));
+    fields["body"] = value(hex(std::span(body).first(size)));
+    fields["trace"] = value(hex(commitment));
+    stored.h18 = true;
+    stored.capture = pack_kev(capture);
+    save(path, stored);
+  }
+  const auto created = integer(at(stored.meta, "created_s"));
+  const auto current = now();
+  need(current >= created && current - created <= 48 * 3600, "Pool request trace retention expired");
+  List args;
+  for (const auto &s : {std::string(worker), text(v[0]), text(v[2]), text(v[3]), std::string()})
+    *args.add_values() = value(s);
+  Obj traced;
+  (*traced.mutable_fields())["trace"] = at(stored.meta, "trace");
+  (*traced.mutable_fields())["body"] = at(stored.meta, "body");
+  *args.add_values() = value(std::move(traced));
+  return frame("mining.ai_response", std::move(args), true);
+}
+
+std::vector<std::uint8_t> open_kev(const Stored &stored, const PoolAiService::H18Callbacks &callbacks,
+    const Hash &request, const Hash &response, const Hash &seed,
+    std::span<const std::uint64_t> path, std::span<const std::uint8_t> previous) {
+  need(bool(callbacks.open) && previous.size() <= max_kev_piece,
+       "Missing H18 replay callback or oversized partials");
+  const auto capture = unpack_kev(stored.capture);
+  const auto prompt_len = integer(at(stored.meta, "prompt_len"));
+  need(prompt_len <= 65536, "Invalid stored Kev-4B prompt length");
+  const auto commitment = kev_commitment(capture, static_cast<std::uint32_t>(prompt_len));
+  need(hex(commitment) == text(at(stored.meta, "trace")), "Kev-4B stored commitment mismatch");
+  H18DecisionAuditContext context;
+  context.accepted_daa = integer(at(stored.meta, "job_daa"));
+  need(consensus::h18_active(context.accepted_daa), "Invalid stored H18 era");
+  context.draw_seed = seed;
+  context.response_id = response;
+  auto &trace = context.commitment.trace;
+  std::copy_n(commitment.begin(), 32, trace.root.begin());
+  trace.prompt_positions = trace.total_positions = capture.prompt.prompt_positions;
+  trace.stage = commitment[40];
+  auto &tokens_root = context.commitment.tokens_root.emplace();
+  std::copy_n(commitment.begin() + 41, 32, tokens_root.begin());
+  auto pieces = callbacks.open(capture, context, request, path, previous);
+  need(!pieces.empty() && pieces.size() <= max_kev_pieces, "Invalid Kev-4B opening piece count");
+  std::vector<NexusH15Buffer> inputs;
+  inputs.reserve(pieces.size());
+  for (auto &piece : pieces)
+    inputs.push_back({piece.data(), piece.size()});
+  OwnedBuffer body;
+  need(nexus_ai_pool_kev_opening(inputs.data(), inputs.size(), response.data(), trace.root.data(),
+                               path.data(), path.size(), previous.data(), previous.size(), &body.buffer) == 0,
+       "Invalid unsigned Kev-4B opening");
+  return {body.buffer.data, body.buffer.data + body.buffer.length};
+}
 } // namespace
 PoolAiService::PoolAiService(std::filesystem::path root, const Hash &model,
-                             Infer infer, Open open)
+                             Infer infer, Open open, H18Callbacks h18)
     : root_(std::move(root)), model_(model), infer_(std::move(infer)),
-      open_(std::move(open)) {
+      open_(std::move(open)), h18_(std::move(h18)) {
   private_directory(root_, true);
-  need(bool(infer_) && bool(open_), "Pool AI callbacks missing");
+  need((bool(infer_) && bool(open_)) || (bool(h18_.infer) && bool(h18_.open)),
+       "Pool AI callbacks missing");
+}
+void PoolAiService::self_test_h18() {
+  need(model_ == kev_4b_model_id && h18_.infer && h18_.open,
+       "H18 pool AI callbacks missing");
+  constexpr char prompt[] = {
+      'K','X','D','Q',1,0,1,0,0,0,'s',1,0,0,0,'q',1,1,0,'a',1,0,'d'};
+  Hash request{}, response{}, seed{};
+  request.fill(0x5a);
+  response.fill(0x48);
+  seed.fill(0x49);
+  const auto capture = h18_.infer(std::string_view(prompt, sizeof(prompt)), request, sizeof(prompt));
+  Stored stored;
+  stored.h18 = true;
+  (*stored.meta.mutable_fields())["trace"] = value(hex(kev_commitment(capture, sizeof(prompt))));
+  stored.capture = pack_kev(capture);
+  (*stored.meta.mutable_fields())["prompt_len"] = value(std::to_string(sizeof(prompt)));
+  (*stored.meta.mutable_fields())["job_daa"] = value(std::to_string(consensus::h18_activation_daa));
+  (void)open_kev(stored, h18_, request, response, seed, {}, {});
 }
 std::string PoolAiService::handle(std::string_view scope,
                                   std::string_view worker,
@@ -427,6 +733,9 @@ std::string PoolAiService::handle(std::string_view scope,
   private_directory(dir);
   try {
     if (method == "mining.ai_request") {
+      if (consensus::h18_active(job_daa))
+        return handle_kev_request(dir, model_, h18_, worker, wire, v, job_daa);
+      need(bool(infer_), "Pool AI legacy inference callback missing");
       need(v.size() >= 5 && v.size() <= 8, "Pool AI request arity");
       std::string task_id = text(v[0]);
       Hash request{};
@@ -441,7 +750,6 @@ std::string PoolAiService::handle(std::string_view scope,
         else if (v[1].kind_case() == Val::kNumberValue) seed_str = std::to_string(static_cast<std::uint64_t>(v[1].number_value()));
       }
       need(hash(v[3]) == model_, "Pool AI model not served");
-      need(!consensus::h18_active(job_daa), "H18 requires a qualified decision trace producer");
       auto tokens = (v.size() > 5) ? integer(v[5]) : 64ULL;
       if (tokens == 0 || tokens > 4096) tokens = 64ULL;
       std::uint64_t flags = (v.size() > 6) ? integer(v[6]) : 0ULL;
@@ -487,46 +795,17 @@ std::string PoolAiService::handle(std::string_view scope,
       auto fingerprint =
           hex(digest(std::to_string(declared_prompt_len) + ":" + identity));
       auto path = dir / (hex(request) + ".trace");
-      auto bytes = durable_read(path);
-      if (!bytes && std::filesystem::exists(dir / "archive")) {
-        private_directory(dir / "archive");
-        bytes = durable_read(dir / "archive" / path.filename());
-      }
+      auto bytes = retained_request(path);
       Stored stored;
       if (bytes) {
         stored = unpack(*bytes);
+        need(!stored.h18, "Pool AI conflicting duplicate request era");
         const auto stored_fingerprint = text(at(stored.meta, "fingerprint"));
         need(stored_fingerprint == fingerprint ||
                  stored_fingerprint == hex(digest(std::to_string(previous_prompt_len) + ":" + identity)),
              "Pool AI conflicting duplicate request");
       } else {
-        std::size_t count = 0;
-        std::uintmax_t total = 0;
-        for (auto &entry : std::filesystem::directory_iterator(dir))
-          if (entry.path().extension() == ".trace") {
-            const auto status = entry.symlink_status();
-            need(std::filesystem::is_regular_file(status),
-                 "Pool trace inventory contains a nonregular file");
-            if (std::filesystem::file_time_type::clock::now() -
-                    entry.last_write_time() >
-                std::chrono::hours(48)) {
-              const auto archive = dir / "archive";
-              private_directory(archive);
-              std::filesystem::rename(entry.path(),
-                                      archive / entry.path().filename());
-              auto response = entry.path();
-              response.replace_extension(".response");
-              if (std::filesystem::exists(response))
-                std::filesystem::rename(response, archive / response.filename());
-              sync_parent(archive / "record");
-              sync_parent(entry.path());
-            } else {
-              ++count;
-              total += entry.file_size();
-            }
-          }
-        need(count < 2048 && total < (4ULL << 30),
-             "Pool trace retention capacity reached");
+        check_retention(dir);
         auto capture =
             infer_(prompt, static_cast<std::uint32_t>(tokens), request,
                    static_cast<std::uint32_t>(declared_prompt_len));
@@ -600,10 +879,13 @@ std::string PoolAiService::handle(std::string_view scope,
   for (auto s : {std::string(worker), hex(request), hex(response)})
     *args.add_values() = value(s);
   *args.add_values() = value(encoded_path);
+  bool h18 = consensus::h18_active(job_daa);
   try {
     auto bytes = durable_read(dir / (hex(request) + ".trace"));
     need(bytes.has_value(), "Pool opening has no locally retained trace");
     auto stored = unpack(*bytes);
+    bytes.reset();
+    h18 = stored.h18;
     need(now() >= integer(at(stored.meta, "created_s")) &&
              now() - integer(at(stored.meta, "created_s")) <= 48 * 3600,
          "Pool opening trace expired");
@@ -616,9 +898,18 @@ std::string PoolAiService::handle(std::string_view scope,
                std::vector<std::uint8_t>(response.begin(), response.end()),
            "Pool response identity changed");
     ::keryx::nexus::ai::OpeningReplayBoundary::checkpoint();
-    auto body = open_(stored.capture, request, response, seed, path, previous);
+    std::vector<std::uint8_t> body;
+    if (h18) {
+      need(nexus_ai_pool_kev_check_opening(wire.data(), wire.size()) == 0,
+           "Invalid H18 opening request");
+      body = open_kev(stored, h18_, request, response, seed, path, previous);
+    } else {
+      need(bool(open_), "Pool AI legacy opening callback missing");
+      body = open_(stored.capture, request, response, seed, path, previous);
+    }
     OpeningReplayBoundary::checkpoint();
-    need(!body.empty() && body.size() <= 512U << 10, "Pool opening body bound");
+    if (!h18)
+      need(!body.empty() && body.size() <= 512U << 10, "Pool opening body bound");
     if (!prior)
       publish(binding, response);
     *args.add_values() = value(hex(body));
@@ -629,6 +920,6 @@ std::string PoolAiService::handle(std::string_view scope,
     *args.add_values() =
         value("Nexus could not verify or recover this opening");
   }
-  return frame("mining.ai_opening_result", std::move(args));
+  return frame("mining.ai_opening_result", std::move(args), h18);
 }
 } // namespace keryx::nexus::ai

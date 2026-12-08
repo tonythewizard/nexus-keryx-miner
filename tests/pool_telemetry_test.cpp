@@ -28,7 +28,7 @@ std::string authorize(StratumV4Client &c,Clock::time_point now){
 int main(){try{
  StratumClientConfig cfg;cfg.pool_url="stratum+tcp://127.0.0.1:1";cfg.worker="synthetic";
  cfg.pool_telemetry.enabled=true;cfg.pool_telemetry.interval_seconds=1;
- cfg.pool_telemetry.model_id=std::string(64,'3');cfg.declared_model_id_hex=cfg.pool_telemetry.model_id;cfg.pool_telemetry.build="cuda";
+ cfg.pool_telemetry.model_id="bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710";cfg.declared_model_id_hex=cfg.pool_telemetry.model_id;cfg.pool_telemetry.build="cuda";
  cfg.pool_telemetry.devices={{0,"NVIDIA","synthetic GPU"}};
  auto unqualified=cfg;unqualified.pool_telemetry.trace_ready=true;bool refused=false;
  try{StratumV4Client unsafe(unqualified);}catch(const std::runtime_error&){refused=true;}
@@ -66,14 +66,15 @@ int main(){try{
  c.poll_pool_extensions(t+std::chrono::seconds(60));frames=c.take_outbound_wire_log();check(frames.size()==1,"stale sample frame missing");
  metrics=parse(frames[0]).fields().at("params").list_value().values(0).struct_value();check(!metrics.fields().contains("hashrate_total"),"missing data invented zero hashrate");
  c.update_pool_work(3000,t+std::chrono::seconds(60));c.set_ai_inference_busy(true);
- c.update_pool_work(3000,t+std::chrono::seconds(90));c.poll_pool_extensions(t+std::chrono::seconds(90));frames=c.take_outbound_wire_log();
+ c.update_pool_work(3000,t+std::chrono::seconds(90));c.poll_pool_extensions(t+std::chrono::seconds(91));frames=c.take_outbound_wire_log();
  check(frames.size()==2,"periodic capability refresh missing");metrics=parse(frames.back()).fields().at("params").list_value().values(0).struct_value();
  check(metrics.fields().at("hashrate_total").number_value()==0&&metrics.fields().at("busy").bool_value(),"measured AI pause not distinguished from missing data");
  reply(c,id(frames.back()),"\"result\":null,\"error\":[20,\"unknown method\",null]");
  auto state=c.telemetry_snapshot();check(state.pool_telemetry_state=="UNSUPPORTED"&&state.rejected_shares==0&&state.accepted_shares==0,"metadata failure altered share receipts");
  c.poll_pool_extensions(t+std::chrono::seconds(120));check(c.take_outbound_wire_log().empty(),"unsupported extension was retried in same session");
- const auto next=authorize(c,t+std::chrono::seconds(121));check(c.telemetry_snapshot().pool_telemetry_state=="HELLO_SENT","failover retained old session status");
- c.update_pool_work(6000,t+std::chrono::seconds(151));c.poll_pool_extensions(t+std::chrono::seconds(151));frames=c.take_outbound_wire_log();
+ const auto reconnect=Clock::now();
+ const auto next=authorize(c,reconnect);check(c.telemetry_snapshot().pool_telemetry_state=="HELLO_SENT","failover retained old session status");
+ c.update_pool_work(6000,reconnect+std::chrono::seconds(30));c.poll_pool_extensions(reconnect+std::chrono::seconds(30));frames=c.take_outbound_wire_log();
  check(c.telemetry_snapshot().pool_telemetry_state=="ACK_UNKNOWN","old pool ACK attributed to new session");
  reply(c,id(next),"\"result\":false,\"error\":null");check(c.telemetry_snapshot().pool_telemetry_state=="REJECTED","negative metadata result accepted");
  c.set_ai_inference_busy(false);
@@ -87,7 +88,7 @@ int main(){try{
  const auto deferred = c.take_pool_ai();
  check(deferred && deferred->request_id == 76 && deferred->job_daa == keryx::nexus::consensus::pom_v5_activation_daa,
        "waiting request did not inherit the first job DAA");
- c.poll_pool_extensions(t+std::chrono::seconds(152));c.take_outbound_wire_log();
+ c.poll_pool_extensions(reconnect+std::chrono::seconds(31));c.take_outbound_wire_log();
  check(c.process_inbound_line("{\"method\":\"mining.ai_request\",\"params\":[]}"),"qualified AI request unhandled");
  auto task=c.take_pool_ai();check(task.has_value(),"qualified AI request not queued");
  check(c.submit_pool_ai_result(task->scope,"{\"method\":\"mining.ai_response\",\"params\":[]}"),"AI result not written");
@@ -107,7 +108,7 @@ int main(){try{
  const auto live_request = [&](char model, unsigned id) {
   check(c.process_inbound_line("{\"id\":" + std::to_string(id) +
         ",\"method\":\"mining.ai_request\",\"params\":[0,0,0,\"" +
-        std::string(64, model) + "\",0]}"), "replay-time request not handled");
+        (model == '3' ? cfg.declared_model_id_hex : std::string(64, model)) + "\",0]}"), "replay-time request not handled");
  };
  const auto check_wait = [](const auto &message, std::chrono::seconds wait) {
   check(message && message->busy_deadline &&
@@ -191,10 +192,82 @@ int main(){try{
  check(frames.size() == 1 && id(frames.front()) == 81, "retired request was silently dropped");
  check(!c.submit_pool_ai_result(task->scope, R"({"method":"mining.ai_response","params":[]})", task->job_daa),
        "an in-flight answer from the retired route was sent");
- c.poll_pool_extensions(t+std::chrono::seconds(153));
+ c.poll_pool_extensions(reconnect+std::chrono::seconds(32));
  frames = c.take_outbound_wire_log();
  check(!frames.empty() && method(frames.front()) == "mining.declare_capabilities" &&
        parse(frames.front()).fields().at("params").list_value().values_size() == 0,
        "H18 did not withdraw pre-H18 capabilities");
+ const std::string kev_model = "d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251";
+ for (const auto *host : {"krx.suprnova.cc", "communistpool.com", "s1.keryxpool.com",
+                           "nodvexa.eu", "cryo-pool.invalid", "custom.invalid"}) {
+  auto kev_cfg = cfg;
+  kev_cfg.pool_url = std::string("stratum+tcp://") + host + ":4404";
+  kev_cfg.declared_model_id_hex = kev_cfg.pool_telemetry.model_id = kev_model;
+  StratumV4Client kev(kev_cfg);
+  kev.enable_loopback_test_mode(true);
+  kev.qualify_pool_ai();
+  check(kev.connect_and_handshake_once(), "H18 mock handshake failed");
+  const auto handshake = kev.take_outbound_wire_log();
+  reply(kev, id(handshake.at(0)), R"("result":[[],"ab",7],"error":null)");
+  check(kev.take_outbound_wire_log().empty(), "H18 capability sent before authorization");
+  reply(kev, id(handshake.at(1)), R"("result":true,"error":null)");
+  const auto check_declaration = [&](const auto &wire, bool ready) {
+    const auto parsed = parse(wire);
+    const auto &fields = parsed.fields();
+    const auto &models = fields.at("params").list_value().values();
+    check(fields.at("method").string_value() == "mining.declare_capabilities" &&
+          fields.at("id").kind_case() == google::protobuf::Value::kNullValue &&
+          fields.at("error").kind_case() == google::protobuf::Value::kNullValue &&
+          models.size() == (ready ? 1 : 0) &&
+          (!ready || models.Get(0).string_value() == kev_model), "H18 capability envelope or model mismatch");
+  };
+  frames = kev.take_outbound_wire_log();
+  check(frames.size() == 1, "H18 capability was not sent inline after authorize");
+  check_declaration(frames.at(0), true);
+  const auto tick = Clock::now();
+  kev.poll_pool_extensions(tick);
+  frames = kev.take_outbound_wire_log();
+  check(frames.size() == 1 && method(frames.at(0)) == "mining.hello", "H18 hello absent");
+  const auto check_metadata = [&](const auto &wire) {
+    const auto parsed = parse(wire);
+    const auto &metadata = parsed.fields().at("params").list_value().values(0).struct_value().fields();
+    check(metadata.at("trace").number_value() == 1 &&
+          metadata.at("models").list_value().values(0).string_value() == kev_model,
+          "H18 metadata omitted trace-ready Kev-4B");
+  };
+  check_metadata(frames.at(0));
+  const auto at = [&](int seconds) { return tick + std::chrono::seconds(seconds); };
+  notify(kev, h18 - 1);
+  kev.poll_pool_extensions(at(1));
+  frames = kev.take_outbound_wire_log();
+  check_declaration(frames.at(0), false);
+  notify(kev, h18);
+  kev.poll_pool_extensions(at(2));
+  frames = kev.take_outbound_wire_log();
+  check_declaration(frames.at(0), true);
+  check_metadata(frames.at(1));
+  kev.poll_pool_extensions(at(32));
+  frames = kev.take_outbound_wire_log();
+  check(frames.size() == 1 && method(frames.at(0)) == "mining.telemetry", "H18 metrics absent");
+  check_metadata(frames.at(0));
+  kev.poll_pool_extensions(at(92));
+  frames = kev.take_outbound_wire_log();
+  check_declaration(frames.at(0), true);
+
+  kev.process_inbound_line(R"({"id":82,"method":"mining.ai_request","params":[]})");
+  const auto request = kev.take_pool_ai();
+  check(request && request->request_id == 82 && request->job_daa == h18, "H18 request was not dispatched");
+  constexpr auto result = R"({"method":"mining.ai_response","params":[]})";
+  check(!kev.submit_pool_ai_result(request->scope, result, request->job_daa,
+                                 request->connection_epoch + 1), "H18 result accepted a wrong epoch");
+  check(kev.take_outbound_wire_log().empty(), "wrong-epoch result reached the wire");
+  check(kev.submit_pool_ai_result(request->scope, result, request->job_daa,
+                                 request->connection_epoch), "H18 result was not sent");
+  kev.take_outbound_wire_log();
+  kev.set_pool_mining_available(false);
+  kev.poll_pool_extensions(at(93));
+  frames = kev.take_outbound_wire_log();
+  check_declaration(frames.at(0), false);
+ }
  std::cout<<"POOL_TELEMETRY=PASS honest_agent=true post_auth=true measured_rate=true stale_omitted=true pause_zero=true receipt_isolation=true reconnect_reset=true bounded_identity=true mainnet_shares=0\n";return 0;
 }catch(const std::exception&e){std::cerr<<"POOL_TELEMETRY=FAIL "<<e.what()<<'\n';return 1;}}

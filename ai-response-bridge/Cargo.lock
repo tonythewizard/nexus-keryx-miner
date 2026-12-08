@@ -544,6 +544,7 @@ name = "nexus-ai-response-bridge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "blake2b_simd",
  "blake3",
  "borsh",

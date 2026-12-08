@@ -33,7 +33,9 @@ std::string pool_hello_json(const PoolTelemetryOptions &c) {
      <<"\",\"build\":"<<quoted(c.build)<<",\"features\":[\"pom-v5\"]},\"trace\":"<<(c.trace_ready?1:0)
      <<",\"model\":{\"loaded\":"<<(c.model_id.empty()?"false":"true");
   if(!c.model_id.empty())out<<",\"tier\":"<<c.tier<<",\"model_id\":"<<quoted(c.model_id);
-  out<<"}";
+  out<<"},\"models\":[";
+  if(c.trace_ready&&!c.model_id.empty())out<<quoted(c.model_id);
+  out<<']';
   if(!c.devices.empty()) {
     out<<",\"gpus\":[";bool first=true;
     for(const auto &g:c.devices) {

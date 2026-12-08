@@ -403,15 +403,6 @@ pub fn build_opening(
     mut output: impl Write,
 ) -> Result<(), &'static str> {
     use borsh::BorshDeserialize;
-    use keryx_verifiable_inference::{
-        chain,
-        decision::{DecisionAnswer, DECISION_POINT},
-        draw,
-        manifest::{self, Entry},
-        merkle::{b3_chunks_proof, b3_path, b3_root, rt_range_proof, B3_CHUNK},
-        opening::{DecisionLeaf, EntryOpening, LeafChunk},
-    };
-
     let mut frame = Vec::new();
     input
         .take(2 * REQUEST_CAP as u64 + 1)
@@ -421,6 +412,23 @@ pub fn build_opening(
         return Err("invalid Kev-4B opening frame");
     }
     let data = OpeningInput::try_from_slice(&frame[4..]).map_err(|_| "malformed opening input")?;
+    build_opening_bytes(&read_manifest(manifest_path)?, data, &mut output)
+}
+
+fn build_opening_bytes(
+    manifest: &[u8],
+    data: OpeningInput,
+    mut output: impl Write,
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::{
+        chain,
+        decision::{DecisionAnswer, DECISION_POINT},
+        draw,
+        manifest::{self, Entry},
+        merkle::{b3_chunks_proof, b3_path, b3_root, rt_range_proof, B3_CHUNK},
+        opening::{DecisionLeaf, EntryOpening, LeafChunk},
+    };
+
     if data.accepted_daa < H18_ACTIVATION_DAA || !(2..=32768).contains(&data.pos_roots.len()) {
         return Err("invalid Kev-4B decision era or position count");
     }
@@ -481,8 +489,7 @@ pub fn build_opening(
         })
     };
 
-    let manifest = read_manifest(manifest_path)?;
-    let (entries, products) = manifest::read_file(&manifest).ok_or("invalid Kev-4B manifest")?;
+    let (entries, products) = manifest::read_file(manifest).ok_or("invalid Kev-4B manifest")?;
     if products as u64 != rules.ctx.n_products || entries.len() as u64 != rules.ctx.n_entries {
         return Err("incorrect Kev-4B manifest geometry");
     }
@@ -605,6 +612,35 @@ mod opening_tests {
         capture.extend_from_slice(&2u32.to_le_bytes());
         capture.extend_from_slice(&body);
         assert_eq!(verify(&capture), Ok(()));
+        let manifest = read_manifest(path).unwrap();
+        let sequence = vec![[71u8; 32]; 2304];
+        let pool_root = seq::trace_root(&b3_root(&data.pos_roots), &b3_root(&sequence));
+        let mut pool = b"NXKB".to_vec();
+        pool.extend_from_slice(&data.accepted_daa.to_le_bytes());
+        pool.extend_from_slice(&data.response_id);
+        pool.extend_from_slice(&data.seed);
+        pool.extend_from_slice(&pool_root);
+        pool.extend_from_slice(&data.answer_root);
+        pool.extend_from_slice(&2u32.to_le_bytes());
+        pool.extend_from_slice(&(data.answer.len() as u32).to_le_bytes());
+        pool.extend_from_slice(&data.answer);
+        for position in [&data.marker, &data.pointer] {
+            pool.extend_from_slice(&position.ubatch.to_le_bytes());
+        }
+        for position in [&data.marker, &data.pointer] {
+            pool.extend(position.leaves.iter().flatten());
+        }
+        pool.extend(sequence.iter().flatten());
+        pool.extend_from_slice(&data.marker.row);
+        pool.extend_from_slice(&data.pointer.row);
+        let mut unsigned = Vec::new();
+        assert_eq!(build_pool_opening(&manifest, &pool, &mut unsigned), Ok(()));
+        assert_eq!(&unsigned[..33], &[&[9], data.response_id.as_slice()].concat());
+        pool[76] ^= 1;
+        assert_eq!(
+            build_pool_opening(&manifest, &pool, Vec::new()),
+            Err("pool decision capture commitment mismatch")
+        );
         let ctx = secp256k1::Secp256k1::new();
         let secret = secp256k1::SecretKey::from_slice(&[42; 32]).unwrap();
         let key = secp256k1::Keypair::from_secret_key(&ctx, &secret);
@@ -768,6 +804,43 @@ fn compile_rows_opening(
     output
         .write_all(&body)
         .map_err(|_| "cannot write decision opening")
+}
+
+/// Build and verify an unsigned pool decision against the retained commitment.
+pub(crate) fn build_pool_opening(
+    manifest: &[u8],
+    frame: &[u8],
+    output: impl Write,
+) -> Result<(), &'static str> {
+    use keryx_verifiable_inference::decision::DecisionAnswer;
+
+    fn take<'a>(input: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+        let (part, remaining) = input.split_at_checked(n).ok_or("truncated pool decision capture")?;
+        *input = remaining;
+        Ok(part)
+    }
+    let mut input = frame.strip_prefix(b"NXKB").ok_or("invalid pool decision frame")?;
+    let daa = u64::from_le_bytes(take(&mut input, 8)?.try_into().unwrap());
+    let response = take(&mut input, 32)?.try_into().unwrap();
+    let seed = take(&mut input, 32)?.try_into().unwrap();
+    let trace_root = take(&mut input, 32)?;
+    let answer_root = take(&mut input, 32)?;
+    let n = u32::from_le_bytes(take(&mut input, 4)?.try_into().unwrap()) as usize;
+    let answer_len = u32::from_le_bytes(take(&mut input, 4)?.try_into().unwrap()) as usize;
+    if !(2..=2048).contains(&n) || !(13..=2045).contains(&answer_len) {
+        return Err("invalid pool decision geometry");
+    }
+    let answer = take(&mut input, answer_len)?.to_vec();
+    let parsed = DecisionAnswer::decode(&answer).ok_or("invalid pool decision answer")?;
+    let batches = take(&mut input, n * 4)?;
+    let leaves = take(&mut input, n * 563 * 32)?;
+    let sequence = take(&mut input, 2304 * 32)?;
+    let rows = take(&mut input, (parsed.positions.len() + 1) * 2048)?;
+    let data = opening_from_rows(daa, response, seed, answer, batches, leaves, sequence, rows)?;
+    if !input.is_empty() || data.trace_root != trace_root || data.answer_root != answer_root {
+        return Err("pool decision capture commitment mismatch");
+    }
+    build_opening_bytes(manifest, data, output)
 }
 
 /// Build an unsigned decision piece from the durable record and canonical node

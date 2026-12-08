@@ -470,9 +470,10 @@ pub(crate) fn run_bytes(
     bytes: &[u8],
     mut output: impl Write,
 ) -> Result<(), &'static str> {
+    let pool = bytes.starts_with(b"NXAU");
     let (duty, witness) = if build {
         let frame = bytes
-            .strip_prefix(b"NXAB")
+            .strip_prefix(if pool { b"NXAU" } else { b"NXAB" })
             .ok_or("invalid attention witness framing")?;
         let witness = Witness::try_from_slice(frame).map_err(|_| "invalid attention witness")?;
         (witness.duty.clone(), Some(witness))
@@ -509,7 +510,10 @@ pub(crate) fn run_bytes(
         entries.get(rank as usize).map(|(entry, _)| entry.clone())
     })
     .ok_or("unsupported Kev-4B attention phase")?;
-    if let Some(witness) = witness {
+    if let Some(mut witness) = witness {
+        if pool && !duty.path.is_empty() && witness.parent_root.is_none() {
+            witness.parent_root = partials_root(&witness.parent_partials, draw.attn.head_dim as usize);
+        }
         let body = assemble(draw, witness, &rules.ctx, ctx, |rank| {
             let (_, bytes) = entries.get(rank as usize)?;
             Some(EntryOpening {
