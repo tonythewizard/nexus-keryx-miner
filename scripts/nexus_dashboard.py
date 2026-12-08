@@ -71,42 +71,51 @@ MATRIX_ERROR = 6
 
 
 class SessionLog:
-    """Append-only session rows; snapshots share immutable rows with a fixed end."""
-    def __init__(self, entries=None, end=None):
-        self._entries = [] if entries is None else entries
-        self._end = end
+    """Bounded session history with absolute cursors and read-only snapshots."""
+    def __init__(self, *, capacity=4096):
+        self._entries = deque(maxlen=capacity)
+        self._total = 0
+        self._snapshot = None
 
     def __len__(self):
-        return len(self._entries) if self._end is None else self._end
+        return len(self._entries)
 
     def __getitem__(self, key):
         if isinstance(key, slice):
             start, stop, step = key.indices(len(self))
             return [self._entries[index] for index in range(start, stop, step)]
-        if key < 0: key += len(self)
-        if not 0 <= key < len(self): raise IndexError(key)
         return self._entries[key]
 
     def append(self, row):
-        if self._end is not None: raise TypeError('Session log snapshot is read-only')
+        if isinstance(self._entries, tuple):
+            raise TypeError('Session log snapshot is read-only')
         self._entries.append(row)
+        self._total += 1
+        self._snapshot = None
 
     def __deepcopy__(self, memo):
-        return SessionLog(self._entries, len(self))
+        if isinstance(self._entries, tuple):
+            return self
+        if self._snapshot is None:
+            snapshot = SessionLog(capacity=self._entries.maxlen)
+            snapshot._entries = tuple(self._entries)
+            snapshot._total = self._total
+            self._snapshot = snapshot
+        return self._snapshot
 
     def page(self, before=None, limit=100):
         if before is not None and (type(before) is not int or before < 0):
             raise ValueError('Invalid history cursor')
-        total = len(self)
-        end = total if before is None else min(before, total)
-        start = max(0, end - limit)
-        return self[start:end], {'total': total, 'start': start, 'end': end,
-                                'older_before': start if start else None,
-                                'has_newer': end < total,
-                                'newer_before': end + limit if end + limit < total else None,
-                                'live': before is None}
-
-
+        total = self._total
+        oldest = total - len(self)
+        end = total if before is None else min(max(oldest, before), total)
+        start = max(oldest, end - limit)
+        return self[start-oldest:end-oldest], {
+            'total': total, 'start': start, 'end': end,
+            'older_before': start if start > oldest else None,
+            'has_newer': end < total,
+            'newer_before': end + limit if end + limit < total else None,
+            'live': before is None}
 
 
 def pool_display_name(config, stratum):
@@ -153,6 +162,7 @@ def pool_pipeline_rows(stratum, counters=None):
 
 class DashboardModel:
     def __init__(self):
+        self.revision = 0
         self.events = deque(maxlen=400)
         self.log_history = {name: SessionLog() for name in ('SUBMIT', 'ERROR')}
         self._response_lifecycle_seen = set()
@@ -246,7 +256,8 @@ class DashboardModel:
         snapshot = DashboardModel()
         excluded = {'_render_cache', '_setup_check_thread', '_claim_acks', '_claim_error',
                     '_block_seen', '_block_device', '_winner_seen', '_received_request_ids', '_assigned_request_ids',
-                    '_response_lifecycle_seen', '_amd_ingested_events', '_amd_log_offset', '_amd_log_inode'}
+                    '_response_lifecycle_seen', '_amd_ingested_events', '_amd_log_offset', '_amd_log_stat',
+                    '_amd_log_lane', '_amd_log_payload'}
         for name, value in vars(self).items():
             if name not in excluded:
                 setattr(snapshot, name, copy.deepcopy(value))
@@ -273,17 +284,21 @@ class DashboardModel:
                             "payout_sompi": sum(v[1] for v in self._claim_acks.values()),
                             "transactions": len(self._claim_acks), "status": "SESSION · ACK"}
 
-    def ingest(self, line: str, observed_ns=None) -> dict:
-        obj = None
-        stripped = line.strip()
-        if stripped.startswith("{"):
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                pass
-        if obj is None:
-            obj = {"event": stripped.split(" ", 1)[0] if stripped else "OUTPUT"}
-            obj.update({k: v.rstrip(",") for k, v in KV.findall(stripped)})
+    def ingest(self, line: str | dict, observed_ns=None) -> dict:
+        if isinstance(line, dict):
+            obj = line
+        else:
+            obj = None
+            stripped = line.strip()
+            if stripped.startswith("{"):
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    pass
+            if obj is None:
+                obj = {"event": stripped.split(" ", 1)[0] if stripped else "OUTPUT"}
+                obj.update({k: v.rstrip(",") for k, v in KV.findall(stripped)})
+        self.revision += 1
         event = str(obj.get("event", "OUTPUT"))
         if event == "V002_UI_FIXTURE":
             self.fixture_mode = True
@@ -444,7 +459,12 @@ class DashboardModel:
             self.stats["kernels"] += 1
         if "CUDA_STALE_DISCARD" in event or obj.get("event") in ("LIVE_CUDA_STALE_DISCARD", "LIVE_H15_CUDA_STALE_DISCARD"):
             self.stats["stale"] += 1
-        if "RUST_VERIFY_FAIL" in stripped: self.stats["rust_failed"] += 1
+        if isinstance(line, str):
+            rust_failed = "RUST_VERIFY_FAIL" in line
+        else:
+            rust_failed = any("RUST_VERIFY_FAIL" in value for value in obj.values()
+                              if isinstance(value, str))
+        if rust_failed: self.stats["rust_failed"] += 1
         winner_lane = ('rx' if event in ('AMD_CANDIDATE_VERIFIED', 'LIVE_RESIDENT_TARGET=FOUND') else
                        'rtx' if event in ('LIVE_CUDA_NONCE=PASS','LIVE_H15_CUDA_NONCE=PASS','NVIDIA_VULKAN_CANDIDATE_VERIFIED') else None)
         if (winner_lane and obj.get('target_satisfied') in (True, 'true') and
@@ -788,6 +808,8 @@ def copy_public_value(value, label):
 
 
 def host_memory(model):
+    if hasattr(model, '_presentation_memory'):
+        return model._presentation_memory
     now = time.monotonic()
     cached = getattr(model, '_host_memory', (0, {}))
     if now - cached[0] < 2: return cached[1]
@@ -1273,8 +1295,12 @@ def build_matrix_frame(height, width, model, gpu, child_status, tab, log_filter=
     elif tab == 4:
         selected = model.log_history.get(log_filter)
         if selected is None: selected = [item for item in model.events if event_matches(item[1], log_filter)]
-        count = max(1, height - 12); model.log_scroll = min(model.log_scroll, max(0, len(selected) - count))
-        end = len(selected) - model.log_scroll; activity(6, height - 9, selected[max(0, end - count):end], "EVENT LOG / " + log_filter + (" / PAUSED SCROLL" if model.log_scroll else " / LIVE"))
+        count = max(1, height - 12)
+        scroll = min(model.log_scroll, max(0, len(selected) - count))
+        if frame_class is MatrixFrame:
+            model.log_scroll = scroll
+        end = len(selected) - scroll
+        activity(6, height - 9, selected[max(0, end - count):end], "EVENT LOG / " + log_filter + (" / PAUSED SCROLL" if scroll else " / LIVE"))
     elif tab == 6:
         api = model.development
         age = time.time() - api.get('unix', 0)
@@ -1909,7 +1935,7 @@ class TelemetryFollower:
             if not isinstance(record, dict): return
             worker = record.get("worker", record)
             if isinstance(worker, dict):
-                model.ingest(json.dumps(worker, separators=(",", ":")), record.get("observed_monotonic_ns"))
+                model.ingest(worker, record.get("observed_monotonic_ns"))
         except (ValueError, TypeError, AttributeError): pass
 
     def bootstrap(self, model):
@@ -1941,6 +1967,7 @@ class TelemetryFollower:
             if len(raw) <= 1024 * 1024: self.ingest_record(model, raw)
         if len(self.pending) > 1024 * 1024:
             self.pending = b""; model.native_health = "INVALID"; model.native_error = "oversized telemetry record"
+            model.revision += 1
         return len(lines)
 
     def replaced(self):

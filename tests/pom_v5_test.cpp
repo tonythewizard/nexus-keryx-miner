@@ -158,13 +158,15 @@ void cu(CUresult r,const char*why){if(r!=CUDA_SUCCESS){const char*n=nullptr;cuGe
 struct Context { CUdevice d{};CUcontext c{};Context(){const auto devices=enumerate_cuda_devices();require(devices.size()==1&&devices[0].uuid==primary_gpu_uuid(),"exclusive GPU identity mismatch");cu(cuDeviceGet(&d,0),"device");cu(cuDevicePrimaryCtxRetain(&c,d),"retain test primary context");cu(cuCtxSetCurrent(c),"bind test context");}~Context(){cuDevicePrimaryCtxRelease(d);} };
 struct DeviceBuffer {CUdeviceptr p{};DeviceBuffer(std::size_t n){cu(cuMemAlloc(&p,n),"test allocation");}~DeviceBuffer(){if(p)cuMemFree(p);}DeviceBuffer(const DeviceBuffer&)=delete;DeviceBuffer(DeviceBuffer&&o)noexcept:p(o.p){o.p=0;} };
 std::size_t free_memory(){std::size_t f=0,t=0;cu(cuMemGetInfo(&f,&t),"test free VRAM");return f;}
-void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,const fs::path&meta_path,bool real) {
+void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,const fs::path&meta_path,bool real, std::uint64_t daa=pom_v5_activation_daa) {
   Context context;model::ReadOnlyGguf model(model_path);Hash id{};id.fill(7);Hash root{};
   std::unique_ptr<model::SparseMerkleIndex>merkle;auto synthetic=blob();auto all=levels(synthetic);
   if(real) {
     id={0xbd,0x34,0x56,0x8c,0xd8,0x9f,0x5f,0x19,0xc6,0xc3,0xa6,0xe1,0xa6,0x1b,0x92,0x9b,0xc8,0x68,0x70,0x94,0x09,0xea,0xad,0x8e,0x67,0x2d,0x85,0xf3,0xc1,0xeb,0x57,0x10};
-    root=official_tier_anchor(h14_activation_daa,0).root;
-    (void)model.verify_sidecar(tree_path,meta_path,id,root,203469888);
+    if(daa>=h18_activation_daa)id=ai::kev_4b_model_id;
+    const auto anchor=official_tier_anchor(daa,0);
+    root=anchor.root;
+    (void)model.verify_sidecar(tree_path,meta_path,id,root,anchor.chunks);
     merkle=std::make_unique<model::SparseMerkleIndex>(model,tree_path,false);
   } else root=all.back()[0];
   std::vector<DeviceBuffer>buffers;std::vector<opoi::ResidentTensor>tensors;
@@ -198,7 +200,7 @@ void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,c
     }
   }
   CudaResidentSearch engine(primary_gpu_uuid(),model,tensors,canonical_view);
-  auto pad=official_v5_pad(0,id,root);if(!real)pad.tiles=61;
+  auto pad=official_v5_pad(0,id,root,daa);if(!real)pad.tiles=61;
   require(engine.prepare_v5(pad),"v5 preparation failed");
   const auto bytes=engine.v5_pad_bytes();require(bytes==pad.tiles*1024,"v5 resident pad bytes wrong");
   for(auto off:std::array<std::uint64_t,3>{0,pad.tiles/2,pad.tiles-1})require(engine.read_v5_pad_tile(off)==v5_pad_tile(pad.seed,off),"GPU ARX fill differs from CPU");
@@ -206,34 +208,34 @@ void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,c
   Hash pph{};pph.fill(42);Hash target{};target.fill(255);const auto timestamp=1700000123ULL;
   const unsigned cases=real?3U:12U;
   for(unsigned i=0;i<cases;++i) {
-    const auto nonce=1234+i;const auto seed=block_seed(pph,timestamp,nonce,pom_v5_activation_daa);
+    const auto nonce=1234+i;const auto seed=block_seed(pph,timestamp,nonce,daa);
     const auto cpu=prove_v5_from_model(seed,0,model.chunk_count()/32,pad,read,[&](auto t){return real?merkle->tile_path(t):path(all,t);});
-    const auto gpu=engine.diagnose_v5(pph,timestamp,pom_v5_activation_daa,nonce);
+    const auto gpu=engine.diagnose_v5(pph,timestamp,daa,nonce);
     require(gpu.offsets==cpu.walk.offsets&&gpu.states==cpu.walk.states,"CUDA v5 full state/offset parity failure");
     // Exercise the actual search route too. Equality at target and rejection
     // at target-1 pin its complete 256-bit output for every sampled nonce.
     const auto exact=pom_pow_value_h3(final_state(cpu.walk),pph);
-    require(engine.run(pph,timestamp,pom_v5_activation_daa,exact,nonce,1).winner==nonce,
+    require(engine.run(pph,timestamp,daa,exact,nonce,1).winner==nonce,
         "selected kernel rejected the exact CPU pow");
     auto below_exact=exact;for(auto &v:below_exact){if(v-- !=0)break;}
-    require(!engine.run(pph,timestamp,pom_v5_activation_daa,below_exact,nonce,1).winner,
+    require(!engine.run(pph,timestamp,daa,below_exact,nonce,1).winner,
         "selected kernel accepted pow below CPU output");
-    artifact(dir/(std::string(real?"real-":"gpu-")+std::to_string(i)+".bin"),0,id,root,model.chunk_count(),pad,pph,timestamp,nonce,gpu,cpu.proof);
+    artifact(dir/(std::string(real?"real-":"gpu-")+std::to_string(i)+".bin"),0,id,root,model.chunk_count(),pad,pph,timestamp,nonce,gpu,cpu.proof,daa);
   }
   // Exercise target screening and partial final blocks against independently computed CPU walks.
   const auto count=real?5U:9U;Hash minimum{};minimum.fill(255);std::uint64_t expected=UINT64_MAX;
-  for(unsigned i=0;i<count;++i){const auto nonce=2000+i;const auto w=walk_v5_from_model(block_seed(pph,timestamp,nonce,pom_v5_activation_daa),model.chunk_count()/32,pad,read);const auto pow=pom_pow_value_h3(final_state(w),pph);
+  for(unsigned i=0;i<count;++i){const auto nonce=2000+i;const auto w=walk_v5_from_model(block_seed(pph,timestamp,nonce,daa),model.chunk_count()/32,pad,read);const auto pow=pom_pow_value_h3(final_state(w),pph);
     if(little_endian_leq(pow,minimum)){minimum=pow;expected=nonce;}}
-  const auto found=engine.run(pph,timestamp,pom_v5_activation_daa,minimum,2000,count);
+  const auto found=engine.run(pph,timestamp,daa,minimum,2000,count);
   require(found.winner&&*found.winner==expected&&found.completed==count,"v5 target-screened search disagrees with CPU");
   auto below=minimum;for(auto&v:below){if(v-- !=0)break;}
-  require(!engine.run(pph,timestamp,pom_v5_activation_daa,below,2000,count).winner,"v5 below-minimum target accepted");
-  require(engine.run(pph,timestamp,pom_v5_activation_daa,target,2000,count).winner==2000,"v5 lowest winning nonce not selected");
+  require(!engine.run(pph,timestamp,daa,below,2000,count).winner,"v5 below-minimum target accepted");
+  require(engine.run(pph,timestamp,daa,target,2000,count).winner==2000,"v5 lowest winning nonce not selected");
   rejected([&]{(void)engine.read_witness_tiles(1);},"fold-only v4 witness used in v5");
   rejected([&]{(void)engine.run(pph,timestamp,h14_activation_daa,target,1,1);},"v5 pad used in pre-v5 era");
   GpuPreemptionCoordinator ownership;unsigned cycles=0;
   for(bool fail_inference:{false,true}) {
-    require(ownership.run_pom([&]{(void)engine.run(pph,timestamp,pom_v5_activation_daa,target,3000,1,[&](bool){ownership.announce_opoi();});}),"PoM admission failed");
+    require(ownership.run_pom([&]{(void)engine.run(pph,timestamp,daa,target,3000,1,[&](bool){ownership.announce_opoi();});}),"PoM admission failed");
     require(!ownership.run_pom([]{}),"AI priority did not close admission");
     const auto occupied=free_memory();bool restored=false;
     auto handoff=[&]{ownership.run_opoi([&]{engine.release_v5();require(!engine.v5_ready_for(pad)&&engine.v5_pad_bytes()==0,"pad remains ready during AI");
@@ -243,10 +245,11 @@ void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,c
     if(fail_inference)rejected(handoff,"AI exception disappeared");else handoff();
     require(restored&&!ownership.opoi_pending()&&engine.v5_ready_for(pad),"v5 restore/ownership state invalid");
     require(engine.read_v5_pad_tile(pad.tiles-1)==v5_pad_tile(pad.seed,pad.tiles-1),"v5 refill changed pad bytes");
-    require(ownership.run_pom([&]{require(engine.run(pph,timestamp,pom_v5_activation_daa,minimum,2000,count).winner==expected,"v5 search changed after AI resume");}),"PoM not resumed");++cycles;
+    require(ownership.run_pom([&]{require(engine.run(pph,timestamp,daa,minimum,2000,count).winner==expected,"v5 search changed after AI resume");}),"PoM not resumed");++cycles;
   }
-  engine.release_v5();rejected([&]{(void)engine.run(pph,timestamp,pom_v5_activation_daa,target,1,1);},"v5 search used a released pad");
-  auto interrupted=pad;interrupted.tiles=4097;unsigned polls=0;
+  engine.release_v5();rejected([&]{(void)engine.run(pph,timestamp,daa,target,1,1);},"v5 search used a released pad");
+  // Stop before the second slice of a pad just larger than 32 MiB.
+  auto interrupted=pad;interrupted.tiles=32769;unsigned polls=0;
   require(!engine.prepare_v5(interrupted,[&]{return ++polls>=3;}),"v5 fill cancellation ignored");
   require(engine.v5_pad_bytes()==0&&!engine.v5_ready_for(interrupted),"partial pad published as ready");
   require(!engine.prepare_v5(pad,[]{return true;}),"initial AI cancellation ignored");
@@ -272,7 +275,7 @@ void gpu(const fs::path&dir,const fs::path&model_path,const fs::path&tree_path,c
 #endif
 }
 int main(int argc,char**argv){try {
-  require(argc>=3,"usage: v5-test --cpu|--gpu DIR | --gpu-real DIR MODEL TREE META");const fs::path dir=argv[2];fs::create_directories(dir);
+  require(argc>=3,"usage: v5-test --cpu|--gpu DIR | --gpu-real|--gpu-real-h18 DIR MODEL TREE META");const fs::path dir=argv[2];fs::create_directories(dir);
   const std::string mode=argv[1];
   if(mode=="--cpu"){require(argc==3,"unexpected CPU arguments");cpu(dir);return 0;}
   if(mode=="--cpu-real" || mode=="--cpu-real-h18"){
@@ -283,7 +286,12 @@ int main(int argc,char**argv){try {
   }
 #ifdef NEXUS_TEST_HAS_CUDA
   if(mode=="--gpu"){require(argc==3,"unexpected GPU arguments");gpu(dir,dir/"synthetic.gguf",{},{},false);return 0;}
-  if(mode=="--gpu-real"){require(argc==6,"missing real model/tree/meta");gpu(dir,argv[3],argv[4],argv[5],true);return 0;}
+  if(mode=="--gpu-real" || mode=="--gpu-real-h18"){
+    require(argc==6,"missing real model/tree/meta");
+    gpu(dir,argv[3],argv[4],argv[5],true,
+        mode=="--gpu-real-h18" ? h18_activation_daa : pom_v5_activation_daa);
+    return 0;
+  }
 #endif
   throw std::runtime_error("unsupported v5 test mode");
 }catch(const std::exception&e){std::cerr<<"V5_TEST=FAIL "<<e.what()<<'\n';return 1;}}

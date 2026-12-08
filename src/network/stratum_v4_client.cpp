@@ -690,6 +690,7 @@ void StratumV4Client::enable_loopback_test_mode(bool enabled) {
   loopback_test_mode_ = enabled;
   if (enabled) {
     state_ = ConnectionState::Ready;
+    cv_.notify_all();
   }
 }
 
@@ -743,6 +744,7 @@ void StratumV4Client::close_socket_locked() {
   pool_ai_queue_.clear();pool_ai_pending_.clear();
   pool_ai_replay_ = {};
   ++pool_ai_connection_epoch_;
+  cv_.notify_all();
   subscribed_=false;authorized_=false;
   if (socket_) {
     socket_ = std::make_shared<SocketHandle>();
@@ -1636,6 +1638,7 @@ bool StratumV4Client::process_inbound_line(
         active_job_->extranonce2_hex_digits = extranonce2_hex_digits_;
         active_job_->generation =
             job_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        cv_.notify_all();
       }
       return true;
     }
@@ -1655,6 +1658,7 @@ bool StratumV4Client::process_inbound_line(
       pending_challenge_ = StratumChallenge{
           ++challenge_seq_, model_hex, nonce_hex,
           std::chrono::steady_clock::now()};
+      cv_.notify_all();
       std::cout << "{\"event\":\"STRATUM_CHALLENGE_RECEIVED\",\"model_id\":\""
                 << model_hex.substr(0, 16) << "\",\"nonce\":\"" << nonce_hex
                 << "\"}\n"
@@ -1803,6 +1807,7 @@ bool StratumV4Client::process_inbound_line(
           active_job_->header.pom_tier != job.header.pom_tier ||
           consensus::h18_active(active_job_->daa_score) != consensus::h18_active(job.daa_score);
       active_job_ = job;
+      cv_.notify_all();
       if (job_changed_model || previous_trace_ready != trace_ready_for_job_locked()) {
         hello_sent_ = false;
         next_declare_ = {};
@@ -1869,6 +1874,7 @@ bool StratumV4Client::process_inbound_line(
           }
           if (preempt) pool_ai_queue_.push_front(std::move(message));
           else pool_ai_queue_.push_back(std::move(message));
+          cv_.notify_all();
           return true;
         }
       }
@@ -2015,6 +2021,7 @@ bool StratumV4Client::process_inbound_line(
     if (!accepted) {
       authorized_ = false;
       state_ = ConnectionState::AuthorizationRejected;
+      cv_.notify_all();
       pool_telemetry_state_ = "AUTH_REJECTED";
       std::string reason = "Pool authorization rejected";
       if (has_error && err_it->second.kind_case() == google::protobuf::Value::kListValue) {
@@ -2035,6 +2042,7 @@ bool StratumV4Client::process_inbound_line(
     }
     authorized_=true;
     state_ = ConnectionState::Ready;
+    cv_.notify_all();
     last_error_.clear();
     std::cout << "{\"event\":\"STRATUM_AUTHORIZED\",\"worker\":\""
               << json_escape(config_.worker) << "\",\"ping_ms\":" << ping_ms_
@@ -2197,6 +2205,29 @@ bool StratumV4Client::process_inbound_line(
 std::optional<StratumPoolJob> StratumV4Client::current_job() const {
   std::lock_guard lock(mutex_);
   if(!loopback_test_mode_&&(!subscribed_||!authorized_))return std::nullopt;
+  return active_job_;
+}
+
+std::optional<StratumPoolJob> StratumV4Client::wait_for_job(
+    std::optional<std::uint64_t> exhausted_generation, std::chrono::milliseconds timeout) {
+  std::unique_lock lock(mutex_);
+  const auto connection_epoch = pool_ai_connection_epoch_;
+  const auto has_job = [&] {
+    return (loopback_test_mode_ || (subscribed_ && authorized_)) && active_job_ &&
+           active_job_->generation != exhausted_generation;
+  };
+  const auto has_ai = [&] {
+    return pending_challenge_ || (subscribed_ && authorized_ && !is_ai_inference_busy() &&
+           std::any_of(pool_ai_queue_.begin(), pool_ai_queue_.end(), [&](const auto &message) {
+             return active_job_ || message.method == "mining.ai_opening";
+           }));
+  };
+  cv_.wait_for(lock, timeout, [&] {
+    return stop_requested_.load(std::memory_order_acquire) ||
+           pool_ai_connection_epoch_ != connection_epoch || has_ai() || has_job();
+  });
+  if (stop_requested_.load(std::memory_order_acquire) || has_ai() || !has_job())
+    return std::nullopt;
   return active_job_;
 }
 

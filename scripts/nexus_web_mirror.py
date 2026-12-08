@@ -11,6 +11,58 @@ TABS = ('OVERVIEW', 'GPU', 'AI SERVICE', 'ESCROW', 'LOG', 'WALLET', 'DEVELOPMENT
 FILTERS = ('ALL', 'AI', 'SUBMIT', 'JOB', 'ERROR')
 
 
+# Ingestion advances DashboardModel.revision. These fields also have independent
+# producers whose updates can arrive without a worker record.
+_EXPLORER_PAGES = {2: ('inferences',), 3: ('strikes', 'reward'), 5: ('balance', 'reward')}
+
+_POLLED_FIELDS = ('wallet', 'updates', 'development', 'explorer', 'setup', 'gpu_devices',
+                  'mining_mode_cfg', 'amd_lane', 'gpu_selection_runtime', 'ai_backend',
+                  'gpu_winners', 'native', 'native_received_ns', 'native_health', 'stratum')
+
+
+class PresentationCache:
+    """Publish detached views and reuse read-only frames between requests."""
+    def __init__(self):
+        self.source = None
+        self.view = dashboard.DashboardModel()
+        self.gpu = 'UNKNOWN'
+        self.frame_key = self.frame = None
+
+    def publish(self, model, gpu):
+        memory = dashboard.host_memory(model)
+        escrow = {k: v for k, v in model.escrow_available.items() if k != 'age_s'}
+        view = self.view
+        if (self.source is model and model.revision == view.revision and gpu == self.gpu and
+                memory == view._presentation_memory and escrow == view.escrow_available and
+                all(getattr(model, name, None) == getattr(view, name, None) for name in _POLLED_FIELDS)):
+            return
+        view = model.presentation_copy()
+        view._presentation_memory = memory
+        view.escrow_available.pop('age_s', None)
+        self.source, self.view, self.gpu = model, view, gpu
+
+    def snapshot(self, tab, log_filter, height, preferences, log_before):
+        model = self.view
+        # These displays can change as observations age without new input.
+        amd_age = time.monotonic_ns() - model.amd_lane.get('observed_monotonic_ns', 0)
+        explorer_status = tuple(dashboard.explorer_view(model, name)[1]
+                                for name in _EXPLORER_PAGES.get(tab, ()))
+        if tab == 3:
+            worker_age = time.time() - (model.escrow_metrics.get('strike_observed_unix_ms') or 0) / 1000
+            status_fresh = 0 <= worker_age <= dashboard.EXPLORER_TTL
+        elif tab == 6:
+            status_fresh = 0 <= time.time() - model.development.get('unix', 0) <= 6
+        else:
+            status_fresh = None
+        key = (model, tab, log_filter, height, dict(preferences), log_before, model.native_status(),
+               0 <= amd_age <= dashboard.TELEMETRY_STALE_NS, explorer_status, status_fresh)
+        if key != self.frame_key:
+            self.frame = snapshot_for_model(model, self.gpu, tab, log_filter, height=height,
+                                            preferences=preferences, log_before=log_before)
+            self.frame_key = key
+        return self.frame
+
+
 class WebMirror:
     def __init__(self, poll_interval=2):
         if type(poll_interval) not in (int, float) or not .5 <= poll_interval <= 10:
@@ -19,8 +71,8 @@ class WebMirror:
         self.lock = threading.Lock()
         self.refresh = threading.Event()
         self.ready = threading.Event()
-        self.model = dashboard.DashboardModel()
-        self.gpu = 'UNKNOWN'
+        self.presentation_cache = PresentationCache()
+        self.model, self.gpu = self.presentation_cache.view, self.presentation_cache.gpu
         self.thread = threading.Thread(target=self.loop, daemon=True, name='nexus-web-presentation')
         self.thread.start()
 
@@ -62,17 +114,23 @@ class WebMirror:
                         model.gpu_devices = enrich_inventory(status())
                     except (OSError, ValueError): model.gpu_devices = {'error': 'GPU inventory unavailable'}
                     gpu_due = now + 2
-                view = model.presentation_copy()
-                with self.lock: self.model, self.gpu = view, gpu
-                self.ready.set()
+                with self.lock:
+                    self.presentation_cache.publish(model, gpu)
+                    self.model, self.gpu = self.presentation_cache.view, self.presentation_cache.gpu
+                    self.ready.set()
             except Exception: pass
             time.sleep(self.poll_interval)
 
     def snapshot(self, tab, log_filter='ALL'):
         if type(tab) is not int or not 0 <= tab < len(TABS) or log_filter not in FILTERS:
             raise ValueError('Invalid page/filter')
-        with self.lock: model, gpu = self.model.presentation_copy(), self.gpu
-        return snapshot_for_model(model, gpu, tab, log_filter)
+        from nexus_ui_preferences import load
+        return self.presentation(tab, log_filter, 46, load(), None)[2]
+
+    def presentation(self, tab, log_filter, height, preferences, log_before):
+        with self.lock:
+            frame = self.presentation_cache.snapshot(tab, log_filter, height, preferences, log_before)
+            return self.model, self.gpu, frame
 
 
 def poll_amd_telemetry(model, root):
@@ -102,28 +160,44 @@ def poll_amd_telemetry(model, root):
                 'live_control': True
             })
 
+    def apply_lane(lane, payload):
+        model.amd_lane = dict(lane)
+        model.gpu_winners['rx'] = lane['verified']
+        if not nvidia_on and isinstance(payload, dict):
+            model.native = dict(payload, _source='amd')
+            model.native_received_ns = lane['observed_monotonic_ns']
+            model.native_health = 'LIVE'
+            model.status = 'MINING'
+            model.network = 'mainnet'
+            model.synced = 'true'
+            if isinstance(payload.get('stratum'), dict):
+                model.stratum = payload['stratum']
+
     if not amd_on:
-        if getattr(model, 'amd_lane', None):
-            model.amd_lane['busy'] = False
-            model.amd_lane['hashrate'] = 0.0
+        if model.amd_lane:
+            model.amd_lane.update(busy=False, hashrate=0.0)
         return
 
-    root = Path(root)
-    log_path = root / 'logs/nexus-rx570-live.log'
-    if not log_path.exists():
-        return
+    log_path = Path(root) / 'logs/nexus-rx570-live.log'
     try:
         st = log_path.stat()
         now = time.time()
         if now - st.st_mtime > 30:
-            if getattr(model, 'amd_lane', None):
-                model.amd_lane['busy'] = False
-                model.amd_lane['hashrate'] = 0.0
+            if model.amd_lane:
+                model.amd_lane.update(busy=False, hashrate=0.0)
             return
         size = st.st_size
-        if not hasattr(model, '_amd_ingested_events') or not isinstance(model._amd_ingested_events, set):
+        signature = (st.st_ino, size, st.st_mtime_ns)
+        previous = getattr(model, '_amd_log_stat', None)
+        if signature == previous:
+            lane = model._amd_log_lane
+            if lane and (lane != model.amd_lane or
+                         (not nvidia_on and (model.native or {}).get('_source') != 'amd')):
+                apply_lane(lane, model._amd_log_payload)
+            return
+        if not hasattr(model, '_amd_ingested_events'):
             model._amd_ingested_events = set()
-        prev_inode = getattr(model, '_amd_log_inode', None)
+        prev_inode = previous[0] if previous else None
         prev_offset = getattr(model, '_amd_log_offset', 0)
 
         def is_amd_event(l):
@@ -141,7 +215,7 @@ def poll_amd_telemetry(model, root):
             ))
 
         with open(log_path, 'r', errors='replace') as f:
-            if prev_inode != st.st_ino or size < prev_offset or prev_offset == 0:
+            if prev_inode != st.st_ino or size <= prev_offset:
                 # Bootstrap current AMD session: scan last 32 MB for key events
                 f.seek(max(0, size - 32 * 1024 * 1024))
                 boot_scan = f.readlines()
@@ -158,9 +232,6 @@ def poll_amd_telemetry(model, root):
                 # Read compact tail for latest NEXUS_TELEMETRY snapshot
                 f.seek(max(0, size - 65536))
                 session_lines = f.readlines()
-
-        model._amd_log_inode = st.st_ino
-        model._amd_log_offset = size
 
         hashrate = None
         verified_winners = 0
@@ -197,21 +268,6 @@ def poll_amd_telemetry(model, root):
             if hashrate is not None and approx_completed is not None and amd_payload is not None:
                 break
 
-        # Ingest real AMD block submission and chain observation events from current AMD session
-        def is_amd_event(l):
-            return any(k in l for k in (
-                'LIVE_SUBMIT_RESULT source=AMD_VULKAN',
-                'LIVE_CHAIN_STATUS ',
-                'LIVE_RESIDENT_TARGET=FOUND',
-                'POM_V5_DISPATCH',
-                'POM_V5_CAPABILITY',
-                'LIVE_VULKAN_WORKER=BOOT',
-                'LIVE_VULKAN_WORKER=READY',
-                'LIVE_VULKAN_WORKER=STOP',
-                'LIVE_VULKAN_WORKER=SHUTDOWN',
-                'STARTUP_STATE'
-            ))
-
         chain_seen_hashes = set()
         for line in event_lines:
             stripped = line.strip()
@@ -221,25 +277,25 @@ def poll_amd_telemetry(model, root):
                     chain_seen_hashes.add(m_h.group(1))
         for line in event_lines:
             stripped = line.strip()
-            if is_amd_event(stripped):
-                if stripped not in model._amd_ingested_events:
-                    model._amd_ingested_events.add(stripped)
-                    if stripped.startswith(('LIVE_SUBMIT_RESULT', 'LIVE_CHAIN_STATUS')) or 'LIVE_RESIDENT_TARGET=FOUND' in stripped or 'AMD_CANDIDATE_VERIFIED' in stripped:
-                        model.ingest(stripped)
-                    else:
-                        ts = time.time()
-                        item = (time.strftime('%H:%M:%S', time.localtime(ts)), 'VULKAN', stripped)
-                        model.events.append(item)
-                        for selected, history in model.log_history.items():
-                            if selected in ('ALL', 'AI', 'JOB'):
-                                history.append(item)
-                if stripped.startswith('LIVE_SUBMIT_RESULT ') and 'source=AMD_VULKAN' in stripped and 'state=RPC_ACKNOWLEDGED' in stripped:
-                    m_h = re.search(r'hash=([0-9a-f]{64})', stripped)
-                    if m_h and m_h.group(1) not in chain_seen_hashes:
-                        synth = f'LIVE_CHAIN_STATUS state=CHAIN_OBSERVED hash={m_h.group(1)}'
-                        if synth not in model._amd_ingested_events:
-                            model._amd_ingested_events.add(synth)
-                            model.ingest(synth)
+            if stripped not in model._amd_ingested_events:
+                model._amd_ingested_events.add(stripped)
+                if stripped.startswith(('LIVE_SUBMIT_RESULT', 'LIVE_CHAIN_STATUS')) or 'LIVE_RESIDENT_TARGET=FOUND' in stripped or 'AMD_CANDIDATE_VERIFIED' in stripped:
+                    model.ingest(stripped)
+                else:
+                    ts = time.time()
+                    item = (time.strftime('%H:%M:%S', time.localtime(ts)), 'VULKAN', stripped)
+                    model.events.append(item)
+                    model.revision += 1
+                    for selected, history in model.log_history.items():
+                        if selected in ('ALL', 'AI', 'JOB'):
+                            history.append(item)
+            if stripped.startswith('LIVE_SUBMIT_RESULT ') and 'source=AMD_VULKAN' in stripped and 'state=RPC_ACKNOWLEDGED' in stripped:
+                m_h = re.search(r'hash=([0-9a-f]{64})', stripped)
+                if m_h and m_h.group(1) not in chain_seen_hashes:
+                    synth = f'LIVE_CHAIN_STATUS state=CHAIN_OBSERVED hash={m_h.group(1)}'
+                    if synth not in model._amd_ingested_events:
+                        model._amd_ingested_events.add(synth)
+                        model.ingest(synth)
 
         if hashrate is not None:
             now_mono = time.monotonic_ns()
@@ -268,7 +324,7 @@ def poll_amd_telemetry(model, root):
                 elif str(w) in all_map:
                     fresh_map[str(w)] = all_map[str(w)]
             backend_key = 'vulkan-jit'
-            model.amd_lane = {
+            lane = {
                 'backend': backend_key,
                 'busy': True,
                 'preparing': False,
@@ -290,26 +346,12 @@ def poll_amd_telemetry(model, root):
                 'latency_ms': latency,
                 'observed_monotonic_ns': now_mono
             }
-            # Never overwrite model.native when NVIDIA is enabled; model.native belongs strictly to the primary CUDA worker
-            if not nvidia_on and isinstance(amd_payload, dict):
-                model.native = dict(amd_payload, _source='amd')
-                model.native_received_ns = now_mono
-                model.native_health = 'LIVE'
-                model.status = 'MINING'
-                model.network = 'mainnet'
-                model.synced = 'true'
-                if isinstance(amd_payload.get('stratum'), dict):
-                    model.stratum = amd_payload['stratum']
-            if getattr(model, 'gpu_selection_runtime', None) is not None:
-                if isinstance(model.gpu_selection_runtime, dict):
-                    model.gpu_selection_runtime.update({
-                        'amd_available': True,
-                        'amd_enabled': True,
-                        'amd_applied': True,
-                        'live_control': True
-                    })
-            if hasattr(model, 'gpu_winners') and isinstance(model.gpu_winners, dict):
-                model.gpu_winners['rx'] = verified_winners
+            apply_lane(lane, amd_payload)
+            model._amd_log_lane, model._amd_log_payload = lane, amd_payload
+        else:
+            model._amd_log_lane = model._amd_log_payload = None
+        model._amd_log_stat = signature
+        model._amd_log_offset = size
     except (OSError, ValueError):
         pass
 

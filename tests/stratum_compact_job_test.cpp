@@ -3,6 +3,7 @@
 #include <google/protobuf/struct.pb.h>
 #include <google/protobuf/util/json_util.h>
 #include <array>
+#include <future>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -35,7 +36,15 @@ int main() {
    check(job->nonce_fixed==0x0102000000000000ULL && job->nonce_mask==0x0000ffffffffffffULL,"nonce allocation mismatch");
    check(job->difficulty==0.005,"difficulty lexeme changed");return job->generation;
   };
+  using namespace std::chrono_literals;
+  auto first_wait = std::async(std::launch::async, [&] {
+    return client.wait_for_job(std::nullopt, 3s);
+  });
   auto generation=notify({9007199254740993ULL,9223372036854775808ULL,UINT64_MAX,0});
+  check(first_wait.wait_for(1s) == std::future_status::ready, "notify did not wake job wait");
+  const auto first_job = first_wait.get();
+  check(first_job && first_job->generation == generation, "wait returned the wrong generation");
+  check(!client.wait_for_job(generation, 1ms), "exhausted generation delivered again");
   client.process_inbound_line("{\"method\":\"set_extranonce\",\"params\":[\"0102\",6]}");
   check(client.current_job()->generation==generation,"identical allocation invalidated work");
   client.process_inbound_line("{\"method\":\"mining.set_extranonce\",\"params\":[\"0103\",6]}");
@@ -54,6 +63,12 @@ int main() {
   }
   client.process_inbound_line("{\"id\":"+sid+",\"result\":[false,\"KaspaStratum/1.0.0\"]}");
   check(client.telemetry_snapshot().state=="ERROR","false subscription accepted");
+  auto stop_wait = std::async(std::launch::async, [&] {
+    return client.wait_for_job(client.current_generation(), 3s);
+  });
+  client.stop();
+  check(stop_wait.wait_for(1s) == std::future_status::ready && !stop_wait.get(),
+        "stop did not release job wait");
   std::cout<<"COMPACT_STRATUM=PASS numeric_u64_words=8004 lossless=true endian=little nonce_alias=true work_fields=true invalid_numbers_rejected=true\n";
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -249,6 +249,9 @@ public:
                             std::chrono::steady_clock::time_point read_at = {});
 
   std::optional<StratumPoolJob> current_job() const;
+  // Skip an exhausted generation and return early for AI or connection events.
+  std::optional<StratumPoolJob> wait_for_job(std::optional<std::uint64_t> exhausted_generation,
+                                             std::chrono::milliseconds timeout);
   bool is_job_current(std::uint64_t generation, std::string_view job_id) const;
   std::uint64_t current_generation() const noexcept {
     return job_generation_.load(std::memory_order_acquire);

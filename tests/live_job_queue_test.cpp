@@ -23,14 +23,15 @@ int main() {
     auto first = queue.wait_pop();
     if (!first || first->generation != 1 || !first->lease.valid())
       throw std::runtime_error("first job snapshot/lease invalid");
-    if (!queue.begin_refresh() || queue.admission_allowed(1) || !first->lease.valid())
+    if (!queue.begin_refresh() || queue.admission_allowed(1) ||
+        queue.submission_allowed(1) || !first->lease.valid())
       throw std::runtime_error("refresh must pause admission without prematurely invalidating the lease");
     if (queue.begin_refresh())
       throw std::runtime_error("duplicate notification was not coalesced while refresh was pending");
     if (queue.publish(fields(1, 77)) != LiveJobQueue::PublishResult::Duplicate)
       throw std::runtime_error("duplicate template was not deduplicated");
     if (!first->lease.valid()) throw std::runtime_error("duplicate invalidated active job");
-    if (queue.current_generation() != 1 || !queue.admission_allowed(1))
+    if (queue.current_generation() != 1 || !queue.admission_allowed(1) || !queue.submission_allowed(1))
       throw std::runtime_error("identical canonical job changed generation or failed to resume");
     auto resumed = queue.wait_pop();
     if (!resumed || resumed->generation != 1 || !resumed->lease.valid())
@@ -40,7 +41,8 @@ int main() {
     changed.consensus_identity_wire = {2, 9}; // a consensus-bearing header/parent/target change
     if (queue.publish(std::move(changed)) != LiveJobQueue::PublishResult::Published)
       throw std::runtime_error("replacement job was not published");
-    if (first->lease.valid()) throw std::runtime_error("new generation did not stale old work");
+    if (first->lease.valid() || queue.submission_allowed(1))
+      throw std::runtime_error("new generation did not stale old work");
     auto second = queue.wait_pop();
     if (!second || second->generation != 2 || !second->lease.valid())
       throw std::runtime_error("second generation invalid");

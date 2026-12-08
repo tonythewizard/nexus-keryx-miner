@@ -17,6 +17,63 @@ SPEC.loader.exec_module(dashboard)
 
 
 class DashboardTests(unittest.TestCase):
+    def test_follower_ingests_dicts_and_keeps_text_input(self):
+        model = dashboard.DashboardModel()
+        raw = b'{"worker":{"event":"LIVE_TEMPLATE","generation":21,"daa":99,"synced":true}}'
+        with mock.patch.object(dashboard.json, 'dumps', side_effect=AssertionError('re-serialized')):
+            dashboard.TelemetryFollower.ingest_record(model, raw)
+        self.assertEqual(model.last_job, '21')
+        model.ingest('LIVE_TEMPLATE generation=22 daa=99 synced=true')
+        self.assertEqual(model.last_job, '22')
+
+    def test_session_window_keeps_absolute_cursors_and_stable_snapshots(self):
+        import copy
+        history = dashboard.SessionLog(capacity=3)
+        for row in range(3):
+            history.append((row,))
+        snapshot = copy.deepcopy(history)
+        for row in range(3, 5):
+            history.append((row,))
+        self.assertEqual(snapshot[:], [(0,), (1,), (2,)])
+        self.assertEqual(history[:], [(2,), (3,), (4,)])
+        rows, page = history.page(limit=2)
+        self.assertEqual(rows, [(3,), (4,)])
+        self.assertEqual(page['total'], 5)
+        rows, older = history.page(page['older_before'], limit=2)
+        self.assertEqual(rows, [(2,)])
+        self.assertIsNone(older['older_before'])
+        self.assertEqual(history.page(1)[0], [])
+        self.assertTrue(history.page(1)[1]['has_newer'])
+
+    def test_amd_tail_reads_only_after_stat_change(self):
+        from nexus_web_mirror import poll_amd_telemetry
+        model = dashboard.DashboardModel()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / 'logs').mkdir()
+            path = root / 'logs/nexus-rx570-live.log'
+            path.write_text('Current hashrate is 1.0 Khash/s\n')
+            selection = {'nvidia_pom': True, 'amd_pom': True}
+            with mock.patch('nexus_gpu_selection.configuration', return_value=selection), \
+                    mock.patch('nexus_web_mirror.open', wraps=open) as read:
+                poll_amd_telemetry(model, root)
+                first_sample = model.amd_lane['observed_monotonic_ns']
+                poll_amd_telemetry(model, root)
+                self.assertEqual(read.call_count, 1)
+                self.assertEqual(model.amd_lane['observed_monotonic_ns'], first_sample)
+                selection['amd_pom'] = False
+                poll_amd_telemetry(model, root)
+                self.assertEqual(model.amd_lane['hashrate'], 0)
+                selection['amd_pom'] = True
+                poll_amd_telemetry(model, root)
+                self.assertEqual(model.amd_lane['hashrate'], 1000)
+                self.assertEqual(read.call_count, 1)
+                with path.open('a') as output:
+                    output.write('Current hashrate is 2.0 Khash/s\n')
+                poll_amd_telemetry(model, root)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(model.amd_lane['hashrate'], 2000)
+
     def test_native_ai_activity_labels(self):
         self.assertEqual(dashboard.native_ai_activity({'ai_activity': 'inference'}), 'Inference')
         self.assertEqual(dashboard.native_ai_activity({'ai_activity': 'audit_replay'}), 'Audit replay')

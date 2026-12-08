@@ -661,7 +661,7 @@ __device__ __forceinline__ void v5ls_load(unsigned int* tile_dst, const unsigned
         const unsigned int p = x + 32u * k, col = p >> 1, half = p & 1u;
         const unsigned int word = col * 8u + ((half ^ ((col >> 2) & 1u)) * 4u);
         const unsigned long long sd = __cvta_generic_to_shared(tile_dst + word);
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sd), "l"(tile_src + p * 16u));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "l"(sd), "l"(tile_src + p * 16u) : "memory");
     }
 }
 
@@ -679,9 +679,10 @@ __device__ __forceinline__ unsigned short v3_rho16(int c0, int c1, unsigned int 
     return (unsigned short)res;
 }
 
-__device__ __forceinline__ void v5ls_step(
+template <bool InPlace>
+__device__ __forceinline__ void v5ls_step_impl(
     unsigned int* s_state, const unsigned int* s_tile, unsigned int step_base, unsigned int x,
-    const unsigned int tw_base[4][2]) {
+    const unsigned int tw_base[4][2], const unsigned char* next_tile) {
     const unsigned int gid = x >> 2, tig = x & 3u;
     unsigned int a[2][4];
     #pragma unroll
@@ -696,6 +697,14 @@ __device__ __forceinline__ void v5ls_step(
         const unsigned int col = cg * 8u + gid;
         b[cg][0] = s_tile[v5ls_sw(col, tig)];
         b[cg][1] = s_tile[v5ls_sw(col, tig + 4u)];
+    }
+    if constexpr (InPlace) {
+        // Finish every lane's fragment reads before overwriting either buffer.
+        __syncwarp();
+        if (next_tile) {
+            v5ls_load(const_cast<unsigned int*>(s_tile), next_tile, x);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
     }
     unsigned short* s16 = (unsigned short*)s_state;
     #pragma unroll
@@ -838,7 +847,7 @@ __device__ __forceinline__ void v5ls_walk(
         asm volatile("cp.async.commit_group;");
         const unsigned int step_base = step * 0x9E3779B9u;
         #pragma unroll
-        for (int l = 0; l < NL; l++) v5ls_step(s_ls + l * 768u, s_ls + l * 768u + 256u + cb, step_base, x, tw_base);
+        for (int l = 0; l < NL; l++) v5ls_step_impl<false>(s_ls + l * 768u, s_ls + l * 768u + 256u + cb, step_base, x, tw_base, nullptr);
         __syncwarp();
     }
     asm volatile("cp.async.wait_group 0;");
@@ -899,6 +908,168 @@ extern "C" __global__ void __launch_bounds__(32) pom_mine_v5_lockstep2_seeded(
     unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
     const unsigned long long* h10_seeds, unsigned long long* winner) {
     v5ls_walk<2>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, nonce_base, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+
+// Single-tile scheduling follows the design in ocminer/keryx-miner-supr
+// (497d552, src/pom_mine.cu). This uses the resident kernel's existing
+// canonical loads, matrix transition, pad schedule and nonce-base ABI.
+template <int NL, int WARPS_PER_BLOCK = 1>
+__device__ __forceinline__ void v5ls_walk_inplace(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long nonce_base, unsigned long long n_nonces,
+    unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    extern __shared__ unsigned int s_inplace_base[];
+    const unsigned int warp_id = threadIdx.x >> 5;
+    const unsigned int x = threadIdx.x & 31u;
+    unsigned int* s_ls = s_inplace_base + warp_id * (NL * 512u);
+    constexpr unsigned int GS = 32u / NL;
+    const unsigned int g = x / GS;
+    const unsigned long long i0 = ((unsigned long long)blockIdx.x * WARPS_PER_BLOCK + warp_id) * NL;
+    if (i0 >= n_nonces) return;
+    const unsigned long long my_i = min(i0 + g, n_nonces - 1);
+    const unsigned long long my_seed = h10_seeds[my_i];
+
+    const unsigned int gid = x >> 2, tig = x & 3u;
+    unsigned int tw_base[4][2];
+    #pragma unroll
+    for (unsigned int cg = 0; cg < 4; cg++) {
+        const unsigned int j0 = cg * 8u + tig * 2u;
+        #pragma unroll
+        for (unsigned int gr = 0; gr < 2; gr++) {
+            const unsigned int r0 = gr * 16u + gid;
+            tw_base[cg][gr] = r0 * 0xC2B2AE35u + j0 * 0x85EBCA6Bu;
+        }
+    }
+
+    unsigned long long my_off = v4_barrett_mod(mix64(my_seed ^ V4_OFFSET_FIRST_SALT), n_tiles, inv_n);
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        const auto off = __shfl_sync(0xffffffffu, my_off, l * GS);
+        v5ls_load(s_ls + l * 512u + 256u, wbase + off * 1024ULL, x);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        unsigned int* st = s_ls + l * 512u;
+        const unsigned long long sd = __shfl_sync(0xffffffffu, my_seed, l * GS);
+        unsigned long long h = mix64(sd ^ (V4_S0_ROW_SALT + (unsigned long long)x));
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) { h = mix64(h); st[v5ls_sw(x, k4)] = (unsigned int)h; }
+    }
+    __syncwarp();
+    const unsigned int f0 = v5ls_sw(x, 0);
+    const unsigned long long* st64[NL];
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        st64[l] = reinterpret_cast<const unsigned long long*>(s_ls + l * 512u + f0);
+    }
+    unsigned long long step_salt = 2ULL * V4_OFFSET_STEP_SALT;
+    for (unsigned int step = 1; step <= K; step++) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncwarp();
+        if (step < K) {
+            unsigned long long hs_mine = 0;
+            #pragma unroll
+            for (int l = 0; l < NL; l++) {
+                const unsigned long long r0 = *st64[l];
+                unsigned long long hs = mix64(r0 ^ (unsigned long long)x);
+                const unsigned int lo = __reduce_xor_sync(0xffffffffu, (unsigned int)hs);
+                const unsigned int hi = __reduce_xor_sync(0xffffffffu, (unsigned int)(hs >> 32));
+                hs = ((unsigned long long)hi << 32) | lo;
+                if (l == g) hs_mine = hs;
+            }
+            unsigned long long sf = 0;
+            if ((x & (GS - 1u)) == 0u) {
+                const unsigned int* cur = s_ls + g * 512u + 256u;
+                #pragma unroll
+                for (int wd = 0; wd < 8; wd++) sf = mix64(sf ^ (unsigned long long)cur[wd]);
+            }
+            sf = __shfl_sync(0xffffffffu, sf, g * GS);
+            const unsigned long long raw = mix64(my_seed ^ step_salt ^ sf ^ hs_mine);
+            step_salt += V4_OFFSET_STEP_SALT;
+            const bool pad = ((step + 1u) * k_pad) / 256u != (step * k_pad) / 256u;
+            my_off = pad ? n_tiles + v4_barrett_mod(raw, n_pad, inv_p) : v4_barrett_mod(raw, n_tiles, inv_n);
+        }
+        const unsigned int step_base = step * 0x9E3779B9u;
+        #pragma unroll
+        for (int l = 0; l < NL; l++) {
+            const unsigned char* next_tile = nullptr;
+            if (step < K) {
+                const auto off = __shfl_sync(0xffffffffu, my_off, l * GS);
+                next_tile = off < n_tiles ? wbase + off * 1024ULL : pbase + (off - n_tiles) * 1024ULL;
+            }
+            auto* state = s_ls + l * 512u;
+            v5ls_step_impl<true>(state, state + 256u, step_base, x, tw_base, next_tile);
+        }
+    }
+
+    __syncwarp();
+    // Hash leaves into the tile space, then alternate between tile and state.
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        auto* state = s_ls + l * 512u;
+        unsigned int row[V4_D4];
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) row[k4] = state[v5ls_sw(x, k4)];
+        b3_hash_row32(row, state + 256u + x * 8u);
+    }
+    __syncwarp();
+
+    unsigned int source = 256u;
+    for (unsigned int level = 4; ; --level) {
+        const unsigned int destination = source ^ 256u;
+        const unsigned int parents = 1u << level;
+        // Assign spare lanes to independent nonces at each tree level.
+        for (unsigned int parent = x; parent < NL * parents; parent += 32u) {
+            auto* state = s_ls + (parent >> level) * 512u;
+            const unsigned int node = parent & (parents - 1u);
+            b3_hash_pair(state + source + node * 16u, state + destination + node * 8u);
+        }
+        __syncwarp();
+        source = destination;
+        if (level == 0) break;
+    }
+    if (x < NL && i0 + x < n_nonces) {
+        const auto* root = s_ls + x * 512u + source;
+        const auto fin = static_cast<unsigned long long>(root[0]) |
+                         (static_cast<unsigned long long>(root[1]) << 32);
+        unsigned long long pow[4];
+        pom_pow_fold(fin, p0, p1, p2, p3, pow);
+        if (pom_le_leq(pow, t0, t1, t2, t3)) atomicMin(winner, nonce_base + i0 + x);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64, 6) pom_walk_v5_lockstep_w2_inplace(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long nonce_base, unsigned long long n_nonces,
+    unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_inplace<4, 2>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, nonce_base, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+
+extern "C" __global__ void __launch_bounds__(32) pom_walk_v5_lockstep4_inplace(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long nonce_base, unsigned long long n_nonces,
+    unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_inplace<4>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, nonce_base, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+
+extern "C" __global__ void __launch_bounds__(32) pom_walk_v5_lockstep2_inplace(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long nonce_base, unsigned long long n_nonces,
+    unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_inplace<2>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, nonce_base, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
 }
 
 #include "resident_path_pipeline.cuh"
