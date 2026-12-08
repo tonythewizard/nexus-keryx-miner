@@ -16,7 +16,7 @@ jobs:
   cpu:
     name: Windows x64
     needs: source
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 180
     env:
       VCPKG_DEFAULT_TRIPLET: x64-windows-static-md
