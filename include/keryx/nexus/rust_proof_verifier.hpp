@@ -134,11 +134,18 @@ class RustProofVerifier {
   }
 
   std::vector<std::uint8_t> kev_attention(
-      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, bool build) {
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame, bool build, bool pool_continuation = false) {
     if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (8U << 20))
       throw std::invalid_argument("invalid bounded Kev-4B attention request");
-    return request_decision_plan({'N','X','A',build ? std::uint8_t{'B'} : std::uint8_t{'P'}},
+    return request_decision_plan({'N','X','A',pool_continuation ? std::uint8_t{'U'} : build ? std::uint8_t{'B'} : std::uint8_t{'P'}},
                                  manifest, frame, 5, build ? 112U << 10 : 512);
+  }
+
+  std::vector<std::uint8_t> kev_pool_decision(
+      std::span<const std::uint8_t> manifest, std::span<const std::uint8_t> frame) {
+    if (manifest.empty() || manifest.size() > (1U << 20) || frame.empty() || frame.size() > (40U << 20))
+      throw std::invalid_argument("invalid bounded Kev-4B pool decision request");
+    return request_decision_plan({'N','X','K','B'}, manifest, frame, 34, (112U << 10) - 33);
   }
 
   enum class KevTracePhase { Captures, Weights, Build };

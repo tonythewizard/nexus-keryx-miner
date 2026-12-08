@@ -322,6 +322,7 @@ private:
   PoolAiReplayYield pool_ai_replay_;
   std::uint64_t pool_ai_connection_epoch_{};
   std::chrono::milliseconds pool_ai_busy_wait_{5000};
+  bool send_capabilities_if_due_locked(std::chrono::steady_clock::time_point now);
   [[nodiscard]] bool trace_ready_for_job_locked() const noexcept;
   void expire_waiting_pool_ai_locked(std::chrono::steady_clock::time_point);
   bool decline_pool_ai_locked(const PoolAiMessage &);

@@ -326,6 +326,7 @@ struct H18AttentionPhase {
   std::vector<std::uint64_t> path;
   std::optional<std::array<std::uint8_t, 32>> parent_root;
   std::vector<std::uint8_t> parent_partials;
+  bool derive_pool_parent_root{}; // Pool supplies full partials rather than a node root.
 };
 std::vector<std::uint8_t> build_h18_kev_attention(
     RustProofVerifier &, opoi::StockLlamaRuntime &, const model::ReadOnlyGguf &,
@@ -338,6 +339,11 @@ std::vector<std::vector<std::uint8_t>> build_h18_kev_trace(
     const opoi::KevDecisionTrace &, const H18DecisionAuditContext &,
     const std::array<std::uint8_t, 32> &request_hash);
 
+std::vector<std::uint8_t> build_h18_kev_pool_decision(
+    RustProofVerifier &, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &, const H18DecisionAuditContext &);
+
+std::vector<std::uint8_t> load_h18_kev_manifest(const std::filesystem::path &);
 // Exercises the authenticated native decision runtime with a bounded local fixture.
 std::uint32_t check_h18_kev_capture(RustProofVerifier &, opoi::StockLlamaRuntime &,
                                     const std::filesystem::path &attention_manifest);

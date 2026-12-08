@@ -17,7 +17,7 @@ pub fn run() {
         if n == 0 { return; }
         input.read_exact(&mut header[1..]).expect("truncated verification frame");
         let kind = &header[..4];
-        assert!(kind == b"NXVR" || kind == b"NXKP" || kind == b"NXKS" || kind == b"NXKM" || kind == b"NXRP" || kind == b"NXRB" || kind == b"NXQP" || kind == b"NXQB" || kind == b"NXAP" || kind == b"NXAB" || kind == b"NXTP" || kind == b"NXTF" || kind == b"NXTB");
+        assert!(matches!(kind, b"NXVR" | b"NXKP" | b"NXKS" | b"NXKM" | b"NXKB" | b"NXRP" | b"NXRB" | b"NXQP" | b"NXQB" | b"NXAP" | b"NXAB" | b"NXAU" | b"NXTP" | b"NXTF" | b"NXTB"));
         assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), 1);
         let id = u64::from_le_bytes(header[8..16].try_into().unwrap());
         assert!(id > last_id, "replayed verification frame");
@@ -40,7 +40,7 @@ pub fn run() {
             output.flush().expect("signed decision verification flush");
             continue;
         }
-        if matches!(kind, b"NXKP" | b"NXKM" | b"NXRP" | b"NXRB" | b"NXQP" | b"NXQB" | b"NXAP" | b"NXAB" | b"NXTP" | b"NXTF" | b"NXTB") {
+        if matches!(kind, b"NXKP" | b"NXKM" | b"NXKB" | b"NXRP" | b"NXRB" | b"NXQP" | b"NXQB" | b"NXAP" | b"NXAB" | b"NXAU" | b"NXTP" | b"NXTF" | b"NXTB") {
             let plan = if kind == b"NXKP" {
                 assert_eq!(context_len, 32);
                 assert!(trace_len <= 1 << 20 && proof_len == 0);
@@ -53,16 +53,18 @@ pub fn run() {
                 input.read_exact(&mut context).expect("truncated decision manifest");
                 crate::decision::manifest_plan_bytes(&context)
             } else {
-                let cap = if matches!(kind, b"NXQB" | b"NXAB" | b"NXTF" | b"NXTB") { 8 << 20 } else { 2 << 20 };
+                let cap = if kind == b"NXKB" { 40 << 20 } else if matches!(kind, b"NXQB" | b"NXAB" | b"NXAU" | b"NXTF" | b"NXTB") { 8 << 20 } else { 2 << 20 };
                 assert!(context_len > 0 && context_len <= 1 << 20 && trace_len <= cap && proof_len == 0);
                 context.resize(context_len + trace_len, 0);
                 input.read_exact(&mut context).expect("truncated residual request");
                 let (manifest, frame) = context.split_at(context_len);
                 let mut proof = Vec::new();
-                let result = if matches!(kind, b"NXQP" | b"NXQB") {
+                let result = if kind == b"NXKB" {
+                    crate::decision::build_pool_opening(manifest, frame, &mut proof)
+                } else if matches!(kind, b"NXQP" | b"NXQB") {
                     crate::recurrent::run_bytes(manifest, kind == b"NXQB", frame, &mut proof)
-                } else if matches!(kind, b"NXAP" | b"NXAB") {
-                    crate::attention::run_bytes(manifest, kind == b"NXAB", frame, &mut proof)
+                } else if matches!(kind, b"NXAP" | b"NXAB" | b"NXAU") {
+                    crate::attention::run_bytes(manifest, kind != b"NXAP", frame, &mut proof)
                 } else if matches!(kind, b"NXTP" | b"NXTF" | b"NXTB") {
                     let mode = match kind {
                         b"NXTP" => "plan-h18-trace",

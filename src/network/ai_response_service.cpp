@@ -996,7 +996,8 @@ std::vector<std::uint8_t> build_kev_sequence_audit(
   }
   const auto exchange = [&](std::string_view magic, const std::string &body, bool build) {
     const auto frame = std::string(magic) + body;
-    return attention ? oracle.kev_attention(manifest, kev_bytes_of(frame), build)
+    return attention ? oracle.kev_attention(manifest, kev_bytes_of(frame), build,
+                                           build && attention->derive_pool_parent_root)
                      : oracle.kev_recurrent(manifest, kev_bytes_of(frame), build);
   };
   const auto plan = exchange(attention ? "NXAP" : "NXQP", duty, false);
@@ -1076,7 +1077,8 @@ std::vector<std::uint8_t> build_kev_sequence_audit(
     append_le(witness, attention->parent_partials.size(), 4);
     if (!attention->parent_partials.empty()) append_kev_bytes(witness, attention->parent_partials);
   }
-  return exchange(attention ? "NXAB" : "NXQB", witness, true);
+  return exchange(attention ? (attention->derive_pool_parent_root ? "NXAU" : "NXAB") : "NXQB",
+                  witness, true);
 }
 } // namespace
 
@@ -1329,8 +1331,37 @@ std::optional<RecoveredKevReplay> recover_h18_kev_replay(
   return record;
 }
 
-std::uint32_t check_h18_kev_capture(RustProofVerifier &oracle,
-    opoi::StockLlamaRuntime &runtime, const std::filesystem::path &manifest_path) {
+std::vector<std::uint8_t> build_h18_kev_pool_decision(
+    RustProofVerifier &oracle, std::span<const std::uint8_t> manifest,
+    const opoi::KevDecisionTrace &capture, const H18DecisionAuditContext &context) {
+  const auto &prompt = capture.prompt;
+  if (!context.commitment.tokens_root || !prompt.sequence_roots ||
+      prompt.prompt_positions < 2 || prompt.prompt_positions > 2048 ||
+      prompt.ubatch.size() != prompt.prompt_positions ||
+      prompt.leaves.size() != prompt.prompt_positions * kev_position_leaves ||
+      prompt.sequence_roots->size() != kev_sequence_leaves ||
+      capture.answer.size() < 13 || capture.answer.size() > 2045 ||
+      capture.head_rows.size() != static_cast<std::size_t>(capture.answer[4]) + 1)
+    throw std::invalid_argument("Incomplete Kev-4B pool decision capture");
+
+  std::string frame{"NXKB"};
+  append_le(frame, context.accepted_daa, 8);
+  append_kev_bytes(frame, context.response_id);
+  append_kev_bytes(frame, context.draw_seed);
+  append_kev_bytes(frame, context.commitment.trace.root);
+  append_kev_bytes(frame, *context.commitment.tokens_root);
+  append_le(frame, prompt.prompt_positions, 4);
+  append_le(frame, capture.answer.size(), 4);
+  append_kev_bytes(frame, capture.answer);
+  for (const auto batch : prompt.ubatch) append_le(frame, batch, 4);
+  append_kev_hashes(frame, prompt.leaves);
+  append_kev_hashes(frame, *prompt.sequence_roots);
+  for (const auto &row : capture.head_rows)
+    for (const auto value : row) append_le(frame, std::bit_cast<std::uint32_t>(value), 4);
+  return oracle.kev_pool_decision(manifest, kev_bytes_of(frame));
+}
+
+std::vector<std::uint8_t> load_h18_kev_manifest(const std::filesystem::path &manifest_path) {
   std::ifstream manifest_file(manifest_path, std::ios::binary);
   if (!manifest_file) throw std::runtime_error("Cannot open the H18 Tier 0 attention manifest");
   std::vector<std::uint8_t> manifest((1U << 20) + 1);
@@ -1338,6 +1369,12 @@ std::uint32_t check_h18_kev_capture(RustProofVerifier &oracle,
   if (!manifest_file.eof() || manifest_file.bad())
     throw std::runtime_error("Cannot read a bounded H18 Tier 0 attention manifest");
   manifest.resize(static_cast<std::size_t>(manifest_file.gcount()));
+  return manifest;
+}
+
+std::uint32_t check_h18_kev_capture(RustProofVerifier &oracle,
+    opoi::StockLlamaRuntime &runtime, const std::filesystem::path &manifest_path) {
+  const auto manifest = load_h18_kev_manifest(manifest_path);
   const auto layout = oracle.kev_manifest_plan(manifest);
   const std::vector<std::uint8_t> request{
       'K','X','D','Q',1,0,1,0,0,0,'s',1,0,0,0,'q',1,1,0,'a',1,0,'d'};

@@ -1,6 +1,7 @@
 #include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/pool_ai_service.hpp"
 #include "keryx/nexus/stratum_v4_client.hpp"
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <random>
@@ -31,6 +32,239 @@ std::vector<std::string> answer_key(const std::string &s) {
     key.push_back(args[5].struct_value().fields().at(name).string_value());
   return key;
 }
+// The replay callback supplies synthetic proof bodies. The attention body uses
+// the actual wire field layout so the Rust bridge decodes the path and partials.
+std::vector<std::uint8_t> attention_fixture(const ai::PoolAiService::Hash &response,
+    const ai::PoolAiService::Hash &pos, const ai::PoolAiService::Hash &seq,
+    std::span<const std::uint64_t> path, std::span<const std::uint8_t> prev) {
+  std::vector<std::uint8_t> body{5};
+  for (const auto &hash : {response, pos, seq})
+    body.insert(body.end(), hash.begin(), hash.end());
+  // Three empty entries, norm/position/query lists, output leaf, two
+  // sequence spans, anchor path and three lists of anchor/absorb chunks.
+  body.resize(body.size() + 3 * 7 + 3 + 5 + 2 * 10 + 4, 0);
+  body.push_back(static_cast<std::uint8_t>(path.size()));
+  for (auto child : path)
+    for (unsigned i = 0; i < 8; ++i)
+      body.push_back(static_cast<std::uint8_t>(child >> (8 * i)));
+  body.insert(body.end(), {static_cast<std::uint8_t>(prev.size()), 0, 0, 0});
+  body.insert(body.end(), prev.begin(), prev.end());
+  body.resize(body.size() + 1 + 4 + 10, 0);
+  return body;
+}
+
+extern "C" int nexus_ai_kev_replay_roots(std::uint32_t, const std::uint8_t *,
+    std::size_t, const std::uint8_t *, std::size_t, std::uint8_t *, std::size_t);
+
+void test_h18(const std::filesystem::path &root) {
+  using Service = ai::PoolAiService;
+  constexpr auto daa = consensus::h18_activation_daa;
+  const auto model = stratum::hex_encode_bytes(ai::kev_4b_model_id);
+  const std::string request(64, 'a'), upper(64, 'A'), response(64, '2'), seed(64, '4');
+  const std::string binary{"\x00\xff\x80" "KX", 5};
+  // One final raw DEFLATE stored block containing the binary prompt.
+  const std::string packed = std::string("\x00KZ\x01\x01\x05\x00\xfa\xff", 9) + binary;
+  std::string encoded(4 * ((packed.size() + 2) / 3), '\x00');
+  EVP_EncodeBlock(reinterpret_cast<unsigned char *>(encoded.data()),
+                  reinterpret_cast<const unsigned char *>(packed.data()), packed.size());
+  const auto prefix = R"({"id":12,"method":"mining.ai_request","params":[")" + upper +
+      R"(",")" + response + R"(",")" + request + R"(",")" + model + R"(",")";
+  const auto wire = prefix + encoded + R"(",0,"42",{"trace":{"tier":0,"upload":"https://example.invalid/record"}}]})";
+  const auto replace = [](std::string value, std::string_view from, std::string_view to) {
+    return value.replace(value.find(from), from.size(), to);
+  };
+  const auto packed_length = packed.size();
+  std::size_t expected_length = packed_length;
+  const std::vector<std::uint8_t> partial{0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x3f};
+  unsigned inferred = 0, replayed = 0;
+  bool bad_capture = false, bad_order = false, startup_check = false;
+  Service::H18Callbacks callbacks;
+  callbacks.infer = [&](auto prompt, const auto &hash, auto prompt_len) {
+    if (startup_check) {
+      check(prompt.starts_with("KXDQ") && prompt.size() == prompt_len && hash.front() == 0x5a,
+            "H18 startup check did not use a bounded decision fixture");
+    } else {
+      check(prompt == binary && prompt_len == expected_length && stratum::hex_encode_bytes(hash) == request,
+            "H18 binary prompt, request hash, or opened length changed");
+    }
+    ++inferred;
+    opoi::KevDecisionTrace c;
+    c.prompt.tokens = {248050, 248062};
+    c.prompt.prompt_positions = 2;
+    c.prompt.ubatch = {2, 2};
+    Service::Hash fill;
+    fill.fill(1);
+    c.prompt.leaves.resize(2 * 563, fill);
+    for (unsigned i = 0; i < 2; ++i) {
+      std::vector<std::uint8_t> meta;
+      for (const auto word : {i, 2U, static_cast<unsigned>(c.prompt.tokens[i])})
+        for (unsigned byte = 0; byte < 4; ++byte)
+          meta.push_back(static_cast<std::uint8_t>(word >> (8 * byte)));
+      c.prompt.leaves[(i + 1) * 563 - 1] = consensus::blake3_hash(meta);
+    }
+    fill.fill(2);
+    c.prompt.sequence_roots.emplace(2304, fill);
+    c.positions = {0, 1};
+    c.head_rows.resize(2);
+    c.head_rows[0][256] = 4;
+    c.head_rows[1][0] = 2;
+    c.answer = {'K', 'X', 'D', 'A', 1, 0, 0, 0, 0, 0, 0, 0, 0x3f};
+    if (bad_capture)
+      c.answer.back() ^= 1;
+    return c;
+  };
+  callbacks.open = [&](const auto &c, const auto &context, const auto &hash, auto path, auto prev) {
+    ++replayed;
+    check(c.prompt.tokens == std::vector<std::int32_t>{248050, 248062} &&
+              c.head_rows[0][256] == 4 && context.accepted_daa == daa &&
+              (startup_check ? (context.draw_seed.front() == 0x49 && hash.front() == 0x5a)
+                             : (stratum::hex_encode_bytes(context.draw_seed) == seed &&
+                                stratum::hex_encode_bytes(hash) == request)),
+          "H18 replay data changed");
+    std::array<Service::Hash, 4> roots{};
+    check(nexus_ai_kev_replay_roots(2, c.prompt.leaves.front().data(), 2 * 563 * 32,
+              c.prompt.sequence_roots->front().data(), 2304 * 32, roots.front().data(),
+              roots.size() * 32) == 0 && roots.back() == context.commitment.trace.root,
+          "H18 replay commitment changed");
+    const auto &response_id = context.response_id;
+    const auto pos_root = stratum::parse_hash32_hex(
+        "137e6cb875ef0491f29ec2ad0c50d94282bdd19888cd72f5713cd31fd381d21b");
+    auto attention = attention_fixture(response_id, pos_root, roots[2], path, prev);
+    if (!path.empty()) {
+      check(path.size() == 1 && path.front() == 0 && std::ranges::equal(prev, partial),
+            "H18 continuation path or partials changed");
+      return std::vector<std::vector<std::uint8_t>>{attention};
+    }
+    const auto piece = [&](std::uint8_t tag) {
+      std::vector<std::uint8_t> body((112U << 10) - 33, tag);
+      std::copy(response_id.begin(), response_id.end(), body.begin() + 1);
+      return body;
+    };
+    return std::vector{piece(15), piece(15), attention, piece(6),
+                       piece(bad_order ? 8 : 9), piece(bad_order ? 9 : 8)};
+  };
+  const auto canonical = [](const auto &obj) {
+    check(obj.fields().at("jsonrpc").string_value() == "2.0" &&
+              obj.fields().at("error").kind_case() == google::protobuf::Value::kNullValue &&
+              !obj.fields().contains("id"), "H18 result envelope changed");
+  };
+  const auto refuse = [&](Service &service, const std::string &candidate, std::string_view worker) {
+    try {
+      service.handle("pool-A", worker, candidate, daa);
+    } catch (const std::exception &) {
+      return;
+    }
+    throw std::runtime_error("H18 malformed or conflicting request accepted");
+  };
+  const auto body_args = [](auto &obj) -> const auto & {
+    return obj.fields().at("params").list_value().values();
+  };
+  std::vector<std::string> first;
+  {
+    Service service(root, ai::kev_4b_model_id, {}, {}, callbacks);
+    startup_check = true;
+    service.self_test_h18();
+    check(inferred == 1 && replayed == 1, "H18 startup check skipped a callback");
+    bad_order = true;
+    bool refused_startup = false;
+    try {
+      service.self_test_h18();
+    } catch (const std::exception &) {
+      refused_startup = true;
+    }
+    check(refused_startup, "H18 startup check accepted invalid opening order");
+    bad_order = startup_check = false;
+    inferred = replayed = 0;
+    for (const auto &invalid : {
+           replace(wire, encoded, "@@@@"), replace(wire, encoded, "YR=="),
+           replace(wire, ",0,", ",16,"), replace(wire, ",0,", ",0.0,"),
+           replace(wire, ",0,", R"(,"0",)"), replace(wire, upper, std::string(64, 'b')),
+           replace(wire, response, std::string(64, 'z')), replace(wire, model, std::string(64, '3')),
+           replace(wire, R"("42")", R"("-1")"), replace(wire, R"("tier":0)", R"("tier":1)"),
+           replace(wire, R"("tier":0)", R"("tier":0,"prompt_len":null)"),
+           replace(wire, R"("tier":0)", R"("tier":0,"attention":false)"),
+           replace(wire, R"("tier":0)", R"("tier":0,"chain":false)"),
+           replace(wire, "https://", "ftp://")})
+      refuse(service, invalid, "decision");
+    check(inferred == 0, "H18 malformed request reached inference");
+    bad_capture = true;
+    refuse(service, wire, "decision");
+    bad_capture = false;
+    auto out = service.handle("pool-A", "decision", wire, daa);
+    canonical(parse(out));
+    first = answer_key(out);
+    check(first[0] == "mining.ai_response" && first[1] == "decision" &&
+              first[2] == upper && first[3] == request && first[4] == model &&
+              first[5].empty() && first[6].size() == 146 &&
+              first[6].substr(64, 18) == "020000000200000002" &&
+              first[7] == "4b58444101000000000000003f000000004b58544b",
+          "H18 response commitment or wrapped body changed");
+    check(answer_key(service.handle("pool-A", "decision", replace(wire, "12", "13"), daa)) ==
+              first && inferred == 2, "H18 dispatch ID changed duplicate identity");
+    refuse(service, replace(wire, encoded, "YWJjZA=="), "decision");
+    refuse(service, replace(wire, response, std::string(64, '5')), "decision");
+    expected_length = 1;
+    (void)service.handle("pool-A", "declared",
+        replace(wire, R"("tier":0)", R"("tier":0,"prompt_len":1)"), daa);
+  }
+
+  Service restored(root, ai::kev_4b_model_id, {}, {}, callbacks);
+  check(answer_key(restored.handle("pool-A", "decision", wire, daa)) == first &&
+            inferred == 3, "H18 custody lost after restart");
+  const auto open_prefix = R"({"method":"mining.ai_opening","params":[")" +
+      upper + R"(",")" + response + R"(",")" + seed + R"(",)";
+  const auto opening = open_prefix + R"([],""]})";
+  const auto failure = [&](const std::string &candidate) {
+    const auto obj = parse(restored.handle("pool-A", "decision", candidate));
+    canonical(obj);
+    check(body_args(obj)[4].string_value().empty() && !body_args(obj)[5].string_value().empty(),
+          "Invalid H18 replay released a body");
+  };
+  bad_order = true;
+  failure(replace(opening, response, std::string(64, '6')));
+  bad_order = false;
+  auto initial = parse(restored.handle("pool-A", "decision", opening, daa - 1));
+  canonical(initial);
+  const auto &args = body_args(initial);
+  check(initial.fields().at("method").string_value() == "mining.ai_opening_result" &&
+            args[0].string_value() == "decision" && args[1].string_value() == request &&
+            args[2].string_value() == response && args[3].list_value().values_size() == 0 &&
+            args[5].string_value().empty(), "H18 initial opening routing or fields changed");
+  const auto bundle = stratum::hex_decode_bytes(args[4].string_value());
+  check(bundle.size() > 512U * 1024 && bundle[0] == 0xb0 && bundle[1] == 6, "H18 bundle framing");
+  std::size_t offset = 2;
+  for (auto tag : {15, 15, 5, 6, 9, 8}) {
+    check(bundle.size() - offset >= 5, "Truncated H18 opening piece");
+    std::uint32_t size{};
+    for (unsigned i = 0; i < 4; ++i)
+      size |= std::uint32_t(bundle[offset++]) << (8 * i);
+    check(size >= 33 && size <= bundle.size() - offset && bundle[offset] == tag &&
+              stratum::hex_encode_bytes(std::span(bundle).subspan(offset + 1, 32)) == response,
+          "H18 opening order, length, or unsigned response binding changed");
+    offset += size;
+  }
+  check(offset == bundle.size(), "Trailing H18 opening bundle bytes");
+  const auto phase = open_prefix + R"([0],")" + stratum::hex_encode_bytes(partial) + R"("]})";
+  const auto resumed = parse(restored.handle("pool-A", "decision", phase));
+  canonical(resumed);
+  check(body_args(resumed)[3].list_value().values_size() == 1 &&
+            body_args(resumed)[4].string_value().starts_with("05" + response) &&
+            body_args(resumed)[5].string_value().empty() && replayed == 3,
+        "H18 attention continuation was wrapped or lost");
+  failure(replace(opening, response, std::string(64, '7')));
+  failure(replace(phase, "[0]", R"(["0"])"));
+  failure(replace(phase, "[0]", "[0.0]"));
+  failure(replace(phase, "]}", R"(,"ftp://example.invalid/record"]})"));
+  check(replayed == 3, "Invalid opening reached replay");
+  bool refused_path = false;
+  try {
+    restored.handle("pool-A", "decision", replace(opening, "[]", "[0]"));
+  } catch (const std::exception &) {
+    refused_path = true;
+  }
+  check(refused_path && replayed == 3, "Opening path required previous partials");
+}
+
 int main(int argc, char **argv) {
   try {
     check(argc == 2, "private test root required");
@@ -123,7 +357,9 @@ int main(int argc, char **argv) {
       service.handle("pool-A", "synthetic", opening, 0, [&] { return pending; });
       check(passes == std::vector<unsigned>{0, 0, 1, 2}, "opening did not restart from pass zero");
     }
-    auto good = parse(restarted.handle("pool-A", "synthetic", opening));
+    auto good = parse(restarted.handle("pool-A", "synthetic", opening,
+                                       consensus::h18_activation_daa));
+    check(!good.fields().contains("jsonrpc"), "H15 opening switched wire eras");
     check(good.fields()
                   .at("params")
                   .list_value()
@@ -355,7 +591,8 @@ int main(int argc, char **argv) {
       comp_svc.handle("pool-A", "implicit-length-worker", implicit_wire);
       check(comp_infer_called, "missing prompt_len did not reach inference");
     }
-    std::cout << "POOL_AI_SERVICE=PASS nul_exact=true durable_restart=true "
+    test_h18(root / "h18");
+    std::cout << "POOL_AI_SERVICE=PASS h18_decision=true nul_exact=true durable_restart=true "
                  "interrupted_publication_recovered=true "
                  "duplicate_no_regen=true response_immutable=true "
                  "pool_isolation=true attention_phase=true "

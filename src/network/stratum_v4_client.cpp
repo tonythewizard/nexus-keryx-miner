@@ -59,6 +59,10 @@ using pollfd_t = pollfd;
 namespace keryx::nexus::stratum {
 
 namespace {
+constexpr std::string_view kev_model_hex = "d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251";
+constexpr std::string_view qwen_model_hex = "bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710";
+constexpr std::size_t max_inference_id_bytes = 256;
+
 
 // OpenSSL uses write(), which can raise SIGPIPE on a peer disconnect.
 // Mask only this calling thread and consume only a newly generated signal.
@@ -742,6 +746,7 @@ void StratumV4Client::stop() {
 
 void StratumV4Client::close_socket_locked() {
   pool_ai_queue_.clear();pool_ai_pending_.clear();
+  pending_challenge_.reset();
   pool_ai_replay_ = {};
   ++pool_ai_connection_epoch_;
   cv_.notify_all();
@@ -862,34 +867,43 @@ void StratumV4Client::update_pool_work(std::uint64_t completed,std::chrono::stea
 }
 
 bool StratumV4Client::trace_ready_for_job_locked() const noexcept {
-  // The qualified native dispatcher serves the pre-H18 trace format.
-  return config_.pool_telemetry.trace_ready && active_job_ &&
-         active_job_->header.pom_tier == config_.pool_telemetry.tier &&
-         active_job_->daa_score >= consensus::pom_v5_activation_daa &&
-         !consensus::h18_active(active_job_->daa_score);
+  if (!config_.pool_telemetry.trace_ready || !active_job_ ||
+      active_job_->header.pom_tier != config_.pool_telemetry.tier ||
+      config_.pool_telemetry.tier != 0 ||
+      active_job_->daa_score < consensus::pom_v5_activation_daa)
+    return false;
+  const auto &model = config_.declared_model_id_hex;
+  return consensus::h18_active(active_job_->daa_score)
+      ? model == kev_model_hex : model == qwen_model_hex;
+}
+
+bool StratumV4Client::send_capabilities_if_due_locked(std::chrono::steady_clock::time_point now) {
+  if (now < next_declare_) return true;
+  std::string models;
+  if (pool_mining_available_ && config_.pool_telemetry.trace_ready &&
+      !config_.declared_model_id_hex.empty() && (!active_job_ || trace_ready_for_job_locked()))
+    models = '"' + json_escape(config_.declared_model_id_hex) + '"';
+  const auto written = send_metadata_locked(
+      "{\"id\":null,\"method\":\"mining.declare_capabilities\",\"params\":[" +
+      models + "],\"error\":null}");
+  if (written == MetadataWrite::Broken) {
+    close_socket_locked();
+    state_ = ConnectionState::Reconnecting;
+  }
+  if (written != MetadataWrite::Sent) return false;
+  next_declare_ = now + std::chrono::seconds(90);
+  return true;
 }
 
 void StratumV4Client::poll_pool_extensions(std::chrono::steady_clock::time_point now) {
   std::unique_lock lock(mutex_,std::try_to_lock);
   if(!lock.owns_lock()||!subscribed_||!authorized_)return;
   expire_waiting_pool_ai_locked(now);
+  if (!send_capabilities_if_due_locked(now)) return;
   if(std::any_of(pending_shares_.begin(),pending_shares_.end(),[&](const auto &p){
       return now>=p.second.sent_at&&now-p.second.sent_at<std::chrono::milliseconds(100);}))return;
-  const bool trace_ready = trace_ready_for_job_locked();
-  if(now>=next_declare_) {
-    std::string models;
-    const bool declare_unconditional = endpoint_.host == "nodvexa.eu" ||
-        endpoint_.host == "s1.keryxpool.com" || endpoint_.host == "keryxpool.com" ||
-        endpoint_.host == "communistpool.com" || endpoint_.host == "www.communistpool.com";
-    if (pool_mining_available_ && active_job_ &&
-        !consensus::h18_active(active_job_->daa_score) &&
-        active_job_->header.pom_tier == config_.pool_telemetry.tier &&
-        (declare_unconditional || trace_ready) && !config_.declared_model_id_hex.empty())
-      models='"'+json_escape(config_.declared_model_id_hex)+'"';
-    const auto written=send_metadata_locked("{\"method\":\"mining.declare_capabilities\",\"params\":["+models+"]}");
-    if(written==MetadataWrite::Broken){close_socket_locked();state_=ConnectionState::Reconnecting;return;}
-    next_declare_=now+std::chrono::seconds(written==MetadataWrite::Sent?90:1);
-  }
+  const bool trace_ready = pool_mining_available_ &&
+      (active_job_ ? trace_ready_for_job_locked() : config_.pool_telemetry.trace_ready);
   if(!metadata_session_enabled_)return;
   for(auto i=metadata_pending_.begin();i!=metadata_pending_.end();) {
     if(now-i->second>std::chrono::seconds(30))i=metadata_pending_.erase(i);else ++i;
@@ -996,7 +1010,7 @@ bool StratumV4Client::submit_pool_ai_result(std::string_view scope, std::string_
   if(scope!=endpoint_.raw_url||!authorized_||!subscribed_||
      (connection_epoch && *connection_epoch != pool_ai_connection_epoch_)) return false;
   if (m->second.string_value() == "mining.ai_response" && request_job_daa &&
-      (!trace_ready_for_job_locked() ||
+      (!pool_mining_available_ || !trace_ready_for_job_locked() ||
        consensus::h18_active(*request_job_daa) != consensus::h18_active(active_job_->daa_score)))
     return false;
   const auto now=std::chrono::steady_clock::now();
@@ -1576,6 +1590,29 @@ bool StratumV4Client::process_inbound_line(
     }
 
     const auto params_it = fields.find("params");
+    if (method == "mining.inference_request") {
+      if (params_it == fields.end() ||
+          params_it->second.kind_case() != google::protobuf::Value::kStructValue)
+        return true;
+      const auto &params = params_it->second.struct_value().fields();
+      const auto req = params.find("reqId");
+      if (req == params.end() || req->second.string_value().empty() ||
+          req->second.string_value().size() > max_inference_id_bytes)
+        return true;
+      auto model = params.find("model_id");
+      auto model_hex = model == params.end() ? std::string{} : model->second.string_value();
+      for (auto &ch : model_hex)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const auto error = model_hex == kev_model_hex
+          ? "decision model does not serve untraced chat" : "model not ready";
+      std::lock_guard lock(mutex_);
+      if (authorized_ && subscribed_)
+        send_line_locked("{\"id\":null,\"method\":\"mining.inference_result\",\"params\":{\"reqId\":\"" +
+                         json_escape(req->second.string_value()) + "\",\"ok\":false,\"error\":\"" +
+                         error + "\"},\"error\":null}");
+      return true;
+    }
+
     if (params_it == fields.end() ||
         params_it->second.kind_case() != google::protobuf::Value::kListValue) {
       // Notification or method without params list (e.g. keepalive, custom pool method)
@@ -1651,16 +1688,16 @@ bool StratumV4Client::process_inbound_line(
       const std::string &model_hex = params[0].string_value();
       const std::string &nonce_hex = params[1].string_value();
       (void)parse_hash32_hex(model_hex);
-      const auto nonce_bytes = hex_decode_bytes(nonce_hex);
-      need(nonce_bytes.size() == 8, "Challenge nonce must be 8 bytes (16 hex)");
+      if (nonce_hex.empty() || nonce_hex.size() > max_inference_id_bytes) return true;
 
       std::lock_guard lock(mutex_);
+      if (!authorized_ || !subscribed_) return true;
       pending_challenge_ = StratumChallenge{
           ++challenge_seq_, model_hex, nonce_hex,
           std::chrono::steady_clock::now()};
       cv_.notify_all();
       std::cout << "{\"event\":\"STRATUM_CHALLENGE_RECEIVED\",\"model_id\":\""
-                << model_hex.substr(0, 16) << "\",\"nonce\":\"" << nonce_hex
+                << model_hex.substr(0, 16) << "\",\"nonce\":\"" << json_escape(nonce_hex)
                 << "\"}\n"
                 << std::flush;
       return true;
@@ -1709,7 +1746,8 @@ bool StratumV4Client::process_inbound_line(
           job.window_seed = parse_hash32_hex(seed_hex);
           job.has_window_seed = true;
         }
-        if (job.header.daa_score >= consensus::block_task_activation_daa &&
+        if ((consensus::h18_active(job.daa_score) ||
+             job.header.daa_score >= consensus::block_task_activation_daa) &&
             job.header.task_root != Hash{}) {
           job.task_root = job.header.task_root;
           job.has_task_root = true;
@@ -1777,7 +1815,7 @@ bool StratumV4Client::process_inbound_line(
 
       if (job.protocol_version == 4) {
         if (job.header.daa_score >= consensus::block_task_activation_daa) {
-          if (!job.has_task_root && job.has_window_seed) {
+          if (!consensus::h18_active(job.daa_score) && !job.has_task_root && job.has_window_seed) {
             for (const auto &[s, r] : window_task_roots_) {
               if (s == job.window_seed) {
                 job.task_root = r;
@@ -2008,6 +2046,7 @@ bool StratumV4Client::process_inbound_line(
         state_ == ConnectionState::Connecting) {
       state_ = ConnectionState::Subscribed;
     }
+    if (authorized_) (void)send_capabilities_if_due_locked(now);
     return true;
   }
 
@@ -2041,6 +2080,8 @@ bool StratumV4Client::process_inbound_line(
       return true;
     }
     authorized_=true;
+    if (subscribed_) (void)send_capabilities_if_due_locked(now);
+    if (!authorized_) return true;
     state_ = ConnectionState::Ready;
     cv_.notify_all();
     last_error_.clear();
@@ -2272,7 +2313,7 @@ void StratumV4Client::commit_window_task_root(const Hash &window_seed,
     window_task_roots_.emplace_back(window_seed, task_root);
   }
   if (active_job_.has_value() && active_job_->protocol_version == 4 &&
-      active_job_->has_window_seed && active_job_->window_seed == window_seed) {
+      !consensus::h18_active(active_job_->daa_score) && active_job_->has_window_seed && active_job_->window_seed == window_seed) {
     active_job_->task_root = task_root;
     if (active_job_->header.daa_score >= consensus::block_task_activation_daa) {
       active_job_->has_task_root = true;
@@ -2293,20 +2334,18 @@ std::optional<StratumChallenge> StratumV4Client::take_pending_challenge() {
 bool StratumV4Client::submit_challenge_response(std::string_view model_id_hex,
                                                 std::string_view nonce_hex,
                                                 std::string_view result_text) {
-  need(!model_id_hex.empty() && !nonce_hex.empty() && !result_text.empty(),
+  need(!model_id_hex.empty() && !nonce_hex.empty() && nonce_hex.size() <= max_inference_id_bytes,
        "Challenge response fields must be non-empty");
   std::lock_guard lock(mutex_);
-  const std::uint64_t rpc_id = next_rpc_id_++;
   const std::string msg =
-      "{\"id\":" + std::to_string(rpc_id) +
-      ",\"method\":\"mining.challenge_response\",\"params\":[\"" +
+      "{\"id\":null,\"method\":\"mining.challenge_response\",\"params\":[\"" +
       json_escape(model_id_hex) + "\",\"" + json_escape(nonce_hex) + "\",\"" +
-      json_escape(result_text) + "\"]}";
+      json_escape(result_text) + "\"],\"error\":null}";
   if (!send_line_locked(msg)) {
     record_error_locked("Failed sending mining.challenge_response");
     return false;
   }
-  ++challenges_passed_;
+  if (!result_text.empty()) ++challenges_passed_;
   std::cout << "{\"event\":\"STRATUM_CHALLENGE_RESPONSE\",\"nonce\":\""
             << json_escape(nonce_hex) << "\",\"bytes\":" << result_text.size()
             << "}\n"
@@ -2365,6 +2404,10 @@ StratumV4Client::submit_share(const VerifiedPoolShare &share, bool *stale_before
              <<"\",\"stage\":\"TARGET_RETARGET\"}\n"<<std::flush;
     return std::nullopt;
   }
+
+  if (consensus::h18_active(share.daa_score) && authorized_ && subscribed_ &&
+      !send_capabilities_if_due_locked(submit_started_at))
+    return std::nullopt;
 
   if(pending_shares_.size()>=1024) {
     last_share_status_="PENDING_SHARE_CAPACITY";
