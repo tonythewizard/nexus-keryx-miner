@@ -7,7 +7,7 @@
 void check(bool ok){if(!ok)throw std::runtime_error("Native trace manifest bridge failed");}
 int main(){try{
  for(unsigned network:{0U,1U})for(unsigned tier=0;tier<5;++tier){
-  const auto daa=network ? 3500ULL:140115000ULL;
+  const auto daa=network ? 1ULL:140115000ULL;
   NexusTraceManifestInfo info{};std::size_t bytes=0,rows=0;
   check(nexus_ai_h15_manifest(network,tier,daa,nullptr,0,&bytes,nullptr,0,&rows,&info)==2);
   check(info.application_abi==9&&info.position_leaves>2*info.n_products);

@@ -62,12 +62,14 @@ class NativePomTelemetry final {
     std::uint64_t accepted_shares{0};
     std::uint64_t rejected_shares{0};
     std::uint64_t stale_shares{0};
+    std::uint64_t stale_share_replies{0};
     std::uint64_t duplicate_shares{0};
     std::uint64_t blocks_submitted{0};
     std::uint64_t pending_shares{0};
     std::uint64_t reconnect_count{0};
     std::uint64_t challenges_passed{0};
     std::string active_job_id;
+    std::uint64_t active_daa_score{};
     std::string window_seed_hex;
     std::string task_root_hex;
     std::string last_error;
@@ -153,6 +155,23 @@ class NativePomTelemetry final {
     service_identity_ = std::move(service_identity);
     wallet_authorized_ = authorized;
   }
+  enum class AiActivity { Inference, AuditReplay };
+
+  class ScopedAiActivity {
+   public:
+    ScopedAiActivity(NativePomTelemetry &telemetry, AiActivity activity)
+        : count_(activity == AiActivity::Inference ? telemetry.active_inference_ :
+                                                      telemetry.active_audit_replays_) {
+      count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ScopedAiActivity(const ScopedAiActivity &) = delete;
+    ScopedAiActivity &operator=(const ScopedAiActivity &) = delete;
+    ~ScopedAiActivity() { count_.fetch_sub(1, std::memory_order_relaxed); }
+
+   private:
+    std::atomic_uint &count_;
+  };
+
   void set_gpu_activity(std::string activity) {
     std::lock_guard lock(state_mutex_);
     gpu_activity_ = std::move(activity);
@@ -198,7 +217,7 @@ class NativePomTelemetry final {
     const auto now_counters = counters();
     const bool stale_valid = now_counters.gpu_work_units_completed != 0;
     const auto stale_fraction = stale_valid
-        ? static_cast<double>(now_counters.proofs_stale + now_counters.stale_work_discarded) /
+        ? static_cast<double>(now_counters.stale_work_discarded) /
               static_cast<double>(now_counters.gpu_work_units_completed)
         : 0.0;
     return {rate_locked(now_ns, 1, Metric::Steps) / 1.0e6,
@@ -291,6 +310,8 @@ class NativePomTelemetry final {
         << ",\"scheduler\":{\"job_invalidations\":" << job_invalidations_.load(std::memory_order_relaxed) << "}"
         << ",\"state\":{\"mining\":\"" << escape_json(mining)
         << "\",\"inference\":\"" << escape_json(inference)
+        << "\",\"ai_activity\":\"" << (active_inference_.load(std::memory_order_relaxed) ? "inference" :
+            active_audit_replays_.load(std::memory_order_relaxed) ? "audit_replay" : "idle")
         << "\",\"gpu_activity\":\"" << escape_json(gpu_activity)
         << "\",\"pom_backend\":\"" << escape_json(pom_backend)
         << "\",\"pause_reason\":\"" << escape_json(pause)
@@ -311,13 +332,15 @@ class NativePomTelemetry final {
         << ",\"accepted_shares\":" << stratum.accepted_shares
         << ",\"rejected_shares\":" << stratum.rejected_shares
         << ",\"stale_shares\":" << stratum.stale_shares
+        << ",\"stale_share_replies\":" << stratum.stale_share_replies
         << ",\"duplicate_shares\":" << stratum.duplicate_shares
         << ",\"blocks_submitted\":" << stratum.blocks_submitted
         << ",\"pending_shares\":" << stratum.pending_shares
         << ",\"reconnect_count\":" << stratum.reconnect_count
         << ",\"challenges_passed\":" << stratum.challenges_passed
         << ",\"active_job_id\":\"" << escape_json(stratum.active_job_id)
-        << "\",\"window_seed\":\"" << escape_json(stratum.window_seed_hex)
+        << "\",\"active_daa_score\":" << stratum.active_daa_score
+        << ",\"window_seed\":\"" << escape_json(stratum.window_seed_hex)
         << "\",\"task_root\":\"" << escape_json(stratum.task_root_hex)
         << "\",\"last_error\":\"" << escape_json(stratum.last_error)
         << "\",\"pool_telemetry_state\":\""<<escape_json(stratum.pool_telemetry_state)
@@ -397,6 +420,8 @@ class NativePomTelemetry final {
   mutable std::mutex history_mutex_, state_mutex_;
   std::deque<Sample> history_;
   std::string mining_state_{"STARTING"}, inference_state_{"IDLE"}, pause_reason_{""}, submission_state_{"UNKNOWN"};
+  std::atomic_uint active_inference_{0};
+  std::atomic_uint active_audit_replays_{0};
   std::string gpu_activity_{"WAITING"};
   std::string pom_backend_{"UNKNOWN"};
   std::string payout_address_{}, escrow_public_key_{}, service_identity_{};

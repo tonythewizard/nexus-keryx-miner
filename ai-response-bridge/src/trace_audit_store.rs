@@ -39,6 +39,14 @@ pub struct StoredAttn {
     pub accepted_hash: Option<String>,
 }
 
+impl StoredAttn {
+    /// Recover the last phase's path and partials from its unsigned body.
+    pub fn last_phase(&self) -> Option<(Vec<u64>, Vec<u8>)> {
+        let phase = keryx_verifiable_inference::opening::attn_phase(self.bodies.last()?)?;
+        (phase.0.len() + 1 == self.bodies.len()).then_some(phase)
+    }
+}
+
 #[derive(BorshDeserialize)]
 struct LegacyStoredOpening {
     seed_hash: String,
@@ -283,8 +291,76 @@ fn validate(t:&StoredTrace)->io::Result<()> {
         || t.gen_secs.is_some_and(|s|!s.is_finite()||s<=0.0)
         || t.trace.seq.as_ref().is_some_and(|s|s.leaves.is_empty() || keryx_verifiable_inference::merkle::b3_root(&s.leaves)!=s.root)
     {return Err(invalid());}
+    if t.attn.as_ref().is_some_and(|attention| attention.last_phase().is_none()) {
+        return Err(invalid());
+    }
     Ok(())
 }
+/// Publish an immutable replay record before its transaction may be sent.
+pub(crate) fn persist_replay_record(dir: &Path, id: &str, data: &[u8]) -> io::Result<()> {
+    if !valid_id(id) || data.is_empty() || data.len() as u64 > MAX_FILE {
+        return Err(invalid());
+    }
+    check_dir(dir)?;
+    let path = dir.join(format!("{id}.replay"));
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+            if read_replay_record(dir, id, data.len() as u64)?.as_deref() != Some(data) {
+                return Err(invalid());
+            }
+        }
+        Err(e) => return Err(e.error),
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_replay_record(dir: &Path, id: &str, max_len: u64) -> io::Result<Option<Vec<u8>>> {
+    if !valid_id(id) {
+        return Err(invalid());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => check_dir(dir)?,
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let path = dir.join(format!("{id}.replay"));
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_len.min(MAX_FILE) {
+        return Err(invalid());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(invalid());
+        }
+    }
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?.take(meta.len() + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != meta.len() {
+        return Err(invalid());
+    }
+    Ok(Some(data))
+}
+
 fn write_record(dir:&Path,record:&StoredTraceRef<'_>)->io::Result<()> {
     check_dir(dir)?;
     let bytes=borsh::to_vec(record)?;
@@ -390,6 +466,36 @@ mod tests {
         assert_eq!(loaded.len(),2);assert_eq!(loaded[0].version,5);assert!(loaded[0].anchor_hash.is_none());
         assert_eq!(loaded[1].anchor_hash.as_deref(),Some(c.as_str()));assert_eq!(loaded[1].gen_secs,Some(12.5));
         assert_eq!(loaded[1].trace.seq.as_ref().unwrap().leaves,vec![[3;32],[4;32]]);
+    }
+    #[test]
+    fn restores_compressed_attention_through_a_store_restart() {
+        use keryx_verifiable_inference::opening::CompAttnOpening;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let store = TraceStore::new(&state).unwrap();
+        let id = "a".repeat(64);
+        let phase = |path| CompAttnOpening {
+            response_txid: [0xaa; 32],
+            path,
+            partials: vec![7; 8],
+            ..Default::default()
+        }.encode();
+        let mut record = rec(&id, None);
+        record.attn = Some(StoredAttn {
+            bodies: vec![phase(vec![]), phase(vec![2])],
+            payload: String::new(),
+            deadline_daa: 100,
+            accepted_hash: Some("b".repeat(64)),
+        });
+        store.save_queued(record).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let store = TraceStore::new(&state).unwrap();
+        let mut loaded = store.load_all().unwrap().pop().unwrap();
+        assert_eq!(loaded.attn.as_ref().unwrap().last_phase(), Some((vec![2], vec![7; 8])));
+        loaded.attn.as_mut().unwrap().bodies.remove(0);
+        assert!(validate(&loaded).is_err());
     }
     #[test]
     fn corruption_and_unknown_versions_are_retained_and_block_recovery(){

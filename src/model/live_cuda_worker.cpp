@@ -1,3 +1,4 @@
+#include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/pom_h15_lifecycle.hpp"
 #include "keryx/nexus/protocol_rules.hpp"
 #include "keryx/nexus/platform/io.hpp"
@@ -164,8 +165,17 @@ constexpr Hash official_root{0x2c,0x49,0x71,0x64,0xea,0xf2,0x00,0x78,0xad,0xd2,0
 struct QueuedAiRequest { protowire::RpcTransaction transaction; std::uint64_t daa{}; std::string id; std::uint64_t queued_ns{}; std::uint64_t next_attempt_ns{}; };
 class AiRequestQueue final {
 public:
+  void set_model_id(const Hash &id) {
+    std::lock_guard lock(mutex_);
+    expected_model_id_ = id;
+  }
   bool push(const protowire::RpcBlock &block) {
     if (!block.has_header()) return true;
+    Hash expected_model;
+    {
+      std::lock_guard lock(mutex_);
+      expected_model = expected_model_id_;
+    }
     for (const auto &tx : block.transactions()) {
       if (tx.subnetworkid() != ai::request_subnetwork) continue;
       std::string why;
@@ -174,7 +184,7 @@ public:
         std::cerr<<"AI_REQUEST_INVALID daa="<<block.header().daascore()<<" reason="<<why<<"\n"<<std::flush;
         continue;
       }
-      if(parsed->model_id!=official_model) continue;
+      if(parsed->model_id!=expected_model) continue;
       std::lock_guard lock(mutex_);
       if (seen_.contains(parsed->stable_id)) continue;
       if (pending_.size() >= ai::max_pending_requests || seen_.size() >= 10000) {
@@ -206,6 +216,7 @@ public:
   std::size_t size() const noexcept { std::lock_guard lock(mutex_);return pending_.size(); }
 private:
   mutable std::mutex mutex_;
+  Hash expected_model_id_{official_model};
   std::deque<QueuedAiRequest> pending_;
   std::unordered_set<std::string> seen_;
   bool overflow_{};
@@ -448,10 +459,29 @@ std::array<std::uint8_t, 32> parse_hash32(std::string_view text) {
   return result;
 }
 std::unique_ptr<opoi::StockLlamaRuntime> initialize_inference(
-    StartupReadiness &startup, const fs::path &model_path,bool run_self_test=true) {
+    StartupReadiness &startup, const fs::path &model_path, bool run_self_test = true,
+    bool kev_model = false, RustProofVerifier *oracle = nullptr) {
     const char *library_env = std::getenv("NEXUS_OPOI_LIBRARY");
     if (!library_env || !*library_env)
       throw std::runtime_error("NEXUS_OPOI_LIBRARY is required for inference readiness");
+    if (kev_model) {
+      auto shared_runtime = std::make_unique<opoi::StockLlamaRuntime>(
+          library_env, model_path.string(), opoi::StockLlamaModel::kev4b);
+      startup.record("CUDA_ENGINE_READY", StartupResult::Pass,
+                     "authenticated Kev-4B model loaded with ABI16");
+      if (!run_self_test) return shared_runtime;
+      if (!oracle)
+        throw std::runtime_error("RustProofVerifier is required for Kev-4B startup self-test");
+      const auto manifest_path = fs::path(NEXUS_SOURCE_ROOT) /
+          "ai-response-bridge/assets/trace-manifests/attn-h18-tier0.bin";
+      const auto positions = ai::check_h18_kev_capture(*oracle, *shared_runtime, manifest_path);
+      startup.record("INFERENCE_SELF_TEST", StartupResult::Pass,
+                     "H18 Tier 0 decision and sequence capture completed");
+      std::cout << "H18_KEV_CUDA_SELF_TEST=PASS positions=" << positions
+                << " sequence_roots=2304 submitted=false cuda_runtime_retained_for_shared_resident_model=true\n"
+                << std::flush;
+      return shared_runtime;
+    }
     opoi::Challenge self_test_challenge = opoi::parse_challenge(
         "bd34568cd89f5f19c6c3a6e1a61b929bc868709409eaad8e672d85f3c1eb5710:0011aaff");
     std::string self_test_wire;
@@ -475,6 +505,23 @@ std::unique_ptr<opoi::StockLlamaRuntime> initialize_inference(
     std::cout << "INFERENCE_SELF_TEST=PASS source=local_fixture response_bytes="
               << self_test_wire.size() << " submitted=false cuda_runtime_retained_for_shared_resident_model=true\n" << std::flush;
     return shared_runtime;
+}
+
+void check_h18_kev_runtime(const fs::path &model_path, RustProofVerifier &oracle,
+                           StartupReadiness &startup) {
+  const char *library = std::getenv("NEXUS_OPOI_LIBRARY");
+  if (!library || !*library)
+    throw std::runtime_error("NEXUS_OPOI_LIBRARY is required for Kev-4B inference");
+  const auto manifest_path = fs::path(NEXUS_SOURCE_ROOT) /
+      "ai-response-bridge/assets/trace-manifests/attn-h18-tier0.bin";
+  opoi::StockLlamaRuntime runtime(library, model_path.string(), opoi::StockLlamaModel::kev4b);
+  startup.record("CUDA_ENGINE_READY", StartupResult::Pass, "authenticated Kev-4B model loaded with ABI16");
+  const auto positions = ai::check_h18_kev_capture(oracle, runtime, manifest_path);
+  startup.record("INFERENCE_SELF_TEST", StartupResult::Pass,
+                 "H18 Tier 0 decision and sequence capture completed");
+  std::cout << "H18_KEV_CUDA_SELF_TEST=PASS positions=" << positions
+            << " sequence_roots=2304"
+            << " submitted=false\n" << std::flush;
 }
 
 std::future<void> start_chain_observation(network::SubmitBlockClient &client,
@@ -770,15 +817,39 @@ int main(int argc,char **argv) {
     }
 
     fs::create_directories(outdir);
-    model::ReadOnlyGguf gguf(model_path);
-    const auto sidecar=gguf.verify_sidecar(tree_path,meta_path,official_model,official_root,203469888);
-    if(sidecar.declared_root!=official_root) throw std::runtime_error("GGUF sidecar root mismatch");
+    const auto gguf_owner = std::make_shared<model::ReadOnlyGguf>(model_path);
+    const auto &gguf = *gguf_owner;
+    const auto kev_anchor = official_tier_anchor(h18_activation_daa, 0);
+    const bool is_kev_model = (gguf.chunk_count() == kev_anchor.chunks);
+    const Hash active_model = is_kev_model ? ai::kev_4b_model_id : official_model;
+    const Hash active_root = is_kev_model ? kev_anchor.root : official_root;
+    const std::uint64_t active_chunks = is_kev_model ? kev_anchor.chunks : 203469888ULL;
+    ai_requests.set_model_id(active_model);
+    if (is_kev_model) {
+      const auto *self_test = std::getenv("NEXUS_H18_KEV_SELF_TEST");
+      if (self_test && std::string_view(self_test) == "1" && !pool_mode && !primary_vulkan && !vulkan_ai_config) {
+        gguf.verify_sidecar(tree_path, meta_path, ai::kev_4b_model_id, kev_anchor.root, kev_anchor.chunks);
+        startup.record("MODEL_VERIFIED", StartupResult::Pass,
+                       "Kev-4B model ID, sidecar checksum and H18 Tier 0 Merkle root verified");
+        if (submit_policy.mode != network::WorkerMode::Shadow || submit_enabled || ai_responses_enabled) {
+          startup.record("CUDA_ENGINE_READY", StartupResult::Blocked,
+                         "NEXUS_H18_KEV_SELF_TEST=1 requires shadow mode with submissions and AI responses disabled");
+          return 78;
+        }
+        check_h18_kev_runtime(model_path, rust_verifier, startup);
+        return 0;
+      }
+    }
+    const auto sidecar=gguf.verify_sidecar(tree_path,meta_path,active_model,active_root,active_chunks);
+    if(sidecar.declared_root!=active_root) throw std::runtime_error("GGUF sidecar root mismatch");
     startup.record("MODEL_VERIFIED", StartupResult::Pass,
-                   "GGUF structure, tier model ID, sidecar checksum, chunk count and official Merkle root verified; stock loader also checks full-file SHA-256");
+                   is_kev_model
+                       ? "Kev-4B model ID, sidecar checksum, chunk count and H18 Tier 0 Merkle root verified"
+                       : "GGUF structure, tier model ID, sidecar checksum, chunk count and official Merkle root verified; stock loader also checks full-file SHA-256");
 
     std::unique_ptr<opoi::StockLlamaRuntime> shared_runtime;
     if (!primary_vulkan && (primary_pom_enabled || !vulkan_ai_config))
-      shared_runtime=initialize_inference(startup,model_path,!vulkan_ai_config);
+      shared_runtime=initialize_inference(startup,model_path,!vulkan_ai_config,is_kev_model,&rust_verifier);
     else
       startup.record("CUDA_ENGINE_READY", StartupResult::Pass,
           "selected Vulkan workflow: no CUDA model/context created; Vulkan inference must pass real self-test next");
@@ -827,6 +898,7 @@ int main(int argc,char **argv) {
     const std::string ipfs_api=ipfs_env&&*ipfs_env?ipfs_env:"http://127.0.0.1:5001";
     std::unique_ptr<ai::AiResponseService> ai_response_service;
     const bool native_h15_route=shared_runtime&&shared_runtime->abi_version()==9&&!vulkan_ai_config&&!primary_vulkan;
+    const bool native_h18_route=is_kev_model&&shared_runtime&&shared_runtime->abi_version()==16&&!vulkan_ai_config&&!primary_vulkan;
     ai::AiResponseTransport ai_response_transport(endpoint);
     std::unique_ptr<ai::H15AuditClient> h15_audits;
     if (!pool_mode || pool_local_node_ready) {
@@ -837,7 +909,7 @@ int main(int argc,char **argv) {
             service_identity ? std::string_view(*service_identity) : std::string_view{},
             std::chrono::seconds(5), ServiceRpcQuery::ProvidersOnly);
         const auto listing = ai::provider_listing_status(service_rpc, 0,
-            hex(official_model.data(), official_model.size()),
+            hex(active_model.data(), active_model.size()),
             service_identity ? std::string_view(*service_identity) : std::string_view{}, escrow_key);
         const char *listing_text = listing == ai::ProviderListingStatus::Listed ? "LISTED" :
             listing == ai::ProviderListingStatus::NotListed ? "NOT_LISTED" : "UNKNOWN";
@@ -858,7 +930,7 @@ int main(int argc,char **argv) {
                       ? std::to_string(*service_rpc.strikes.suspended_until_daa) : "null") << "}\n" << std::flush;
         if (listing == ai::ProviderListingStatus::Unknown)
           throw std::runtime_error("authoritative GetServiceProviders snapshot unavailable: " + service_rpc.providers_error);
-        if(!native_h15_route)protocol::require_legacy_worker_era("mainnet", service_rpc.providers_virtual_daa);
+        if(!native_h15_route && !native_h18_route)protocol::require_legacy_worker_era("mainnet", service_rpc.providers_virtual_daa);
         std::cout << "PROVIDER_LISTED=" << listing_text
                   << " meaning=current selected-chain cohort; AiRequest assignment remains cohort-gated\n" << std::flush;
       } catch (const std::exception &e) {
@@ -891,7 +963,8 @@ int main(int argc,char **argv) {
                    "existing escrow secret matches configured x-only key; official payout delegation signature verified");
     telemetry.set_wallet(pay, hex(escrow_pubkey.data(), escrow_pubkey.size()),
                          *service_identity, true);
-    model::SparseMerkleIndex merkle(gguf,tree_path);
+    const auto merkle_owner = std::make_shared<model::SparseMerkleIndex>(gguf,tree_path);
+    const auto &merkle = *merkle_owner;
     if (!pool_mode || pool_local_node_ready) {
       startup.record("AI_REQUEST_SERVICE_READY", StartupResult::Pass,
                      "official block subscription/backfill feeds bounded AiRequest queue; provider cohort is authoritative for request assignment but current non-membership does not block first PoM; private opening uses stock bridge");
@@ -901,9 +974,9 @@ int main(int argc,char **argv) {
         return 78;
       }
       if(native_h15_route)h15_audits=std::make_unique<ai::H15AuditClient>(*shared_runtime,gguf,merkle,
-          developer_data_root()/"state"/"ai-service"/"h15",escrow_secret,endpoint,official_model);
+          developer_data_root()/"state"/"ai-service"/"h15",escrow_secret,endpoint,active_model);
       ai::AiResponseConfig ai_config;ai_config.native_h15=bool(h15_audits)&&h15_audits->ready();ai_config.escrow_secret=escrow_secret;ai_config.escrow_pubkey=escrow_pubkey;
-      ai_config.delegation_signature=delegation;ai_config.model_id=official_model;ai_config.payout_address=pay;
+      ai_config.delegation_signature=delegation;ai_config.model_id=active_model;ai_config.payout_address=pay;
       ai_config.service_identity=*service_identity;ai_config.network="mainnet";ai_config.tier=0;
       ai_config.private_inline_activation_daa=ai::mainnet_private_inference_gate_daa;
       ai_config.signed_response_activation_daa=76'316'623ULL;
@@ -1101,7 +1174,7 @@ int main(int argc,char **argv) {
     const auto disabled=[](const char *name){const char *v=std::getenv(name);return v&&(std::string_view(v)=="1"||std::string_view(v)=="true");};
     scfg.pool_telemetry.enabled=!disabled("NEXUS_POOL_TELEMETRY_DISABLE")&&!disabled("KERYX_TELEMETRY_DISABLE");
     scfg.pool_telemetry.build="cuda";
-    scfg.pool_telemetry.model_id=hex(official_model.data(),official_model.size());
+    scfg.pool_telemetry.model_id=hex(active_model.data(),active_model.size());
     scfg.pool_telemetry.tier=0;
     // The local H15 route does not certify Stratum trace/opening dispatch.
     scfg.pool_telemetry.trace_ready=false;
@@ -1110,7 +1183,7 @@ int main(int argc,char **argv) {
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
     if(secondary_pom_enabled)scfg.pool_telemetry.devices.push_back({1,"AMD",""});
 #endif
-      scfg.declared_model_id_hex = hex(official_model.data(), official_model.size());
+      scfg.declared_model_id_hex = hex(active_model.data(), active_model.size());
       stratum_client = std::make_unique<stratum::StratumV4Client>(std::move(scfg));
       stratum_client->start();
       gpu_ownership.set_busy_callback([client = stratum_client.get()](bool busy) {
@@ -1129,7 +1202,7 @@ int main(int argc,char **argv) {
     std::atomic_uint64_t cuda_engine_initializations{0};
     std::atomic_bool startup_backfill_done{false}, startup_backfill_complete{false}, ingress_failed{false};
     std::atomic_size_t startup_backfill_hashes{0}, startup_backfill_unavailable{0};
-    const auto model_identity=hex(official_model.data(),official_model.size())+hex(official_root.data(),official_root.size());
+    const auto model_identity=hex(active_model.data(),active_model.size())+hex(active_root.data(),active_root.size());
     // Submission authority comes only from the parsed command-line mode and
     // explicit flag. Ambient environment variables are never authorization.
     // Shadow has no SubmitBlock client instance or submission call path.
@@ -1145,6 +1218,8 @@ int main(int argc,char **argv) {
       if(used!=input.size()||parsed<256||parsed>18432||parsed%256)throw std::invalid_argument("NEXUS_POM_BATCH_SIZE must be 256..18432 in steps of 256");
       resident_batch_size=parsed;
     }
+    const auto *profile_env = std::getenv("NEXUS_PROFILE_PROOF_CHUNKS");
+    const bool profile_chunks = profile_env && std::string_view(profile_env) == "1";
     unsigned proof_threads=8;
     if(const char *value=std::getenv("NEXUS_POM_PROOF_THREADS")) {
       const std::string input(value);std::size_t used=0;
@@ -1275,18 +1350,26 @@ int main(int argc,char **argv) {
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
       SecondaryLanePause pause(secondary_lane.get());
 #endif
-      gpu_ownership.run_opoi([&]{note_ai_gpu_pause();resident.reset();engine.reset();},[&]{work();return true;},[]{});
+      gpu_ownership.run_opoi([&]{note_ai_gpu_pause();resident.reset();engine.reset();}, [&] {
+        NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::AuditReplay);
+        work();
+        return true;
+      }, [] {});
     });
     std::unique_ptr<ai::H15AuditClient> pool_h15;
     std::unique_ptr<ai::PoolAiService> pool_ai;
     if(pool_mode&&stratum_client&&native_h15_route&&ai_responses_enabled&&shared_runtime->supports_length_aware_tracing()) {
       pool_h15=std::make_unique<ai::H15AuditClient>(*shared_runtime,gguf,merkle,
-          developer_data_root()/"state"/"pool-ai"/"engine",escrow_secret,endpoint,official_model,true);
+          developer_data_root()/"state"/"pool-ai"/"engine",escrow_secret,endpoint,active_model,true);
       pool_h15->set_gpu_owner([&](const std::function<void()>&work){
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
         SecondaryLanePause pause(secondary_lane.get());
 #endif
-        gpu_ownership.run_opoi([&]{note_ai_gpu_pause();resident.reset();engine.reset();},[&]{work();return true;},[]{});
+        gpu_ownership.run_opoi([&]{note_ai_gpu_pause();resident.reset();engine.reset();}, [&] {
+          NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::AuditReplay);
+          work();
+          return true;
+        }, [] {});
       });
       Hash self_request{};self_request.fill(0x5a);
       constexpr char self_prompt[]="Nexus pool check\0Reply OK.";
@@ -1295,11 +1378,12 @@ int main(int argc,char **argv) {
       },[]{});
       const auto checked=pool_h15->verify_capture(2);
       if(!checked[0])throw std::runtime_error("Pool AI native traced self-test had no verified pieces");
-      pool_ai=std::make_unique<ai::PoolAiService>(developer_data_root()/"state"/"pool-ai"/"records",official_model,
-        [&](std::string_view prompt,std::uint32_t tokens,const Hash&request){
+      pool_ai=std::make_unique<ai::PoolAiService>(developer_data_root()/"state"/"pool-ai"/"records",active_model,
+        [&](std::string_view prompt,std::uint32_t tokens,const Hash&request, std::uint32_t prompt_len){
           telemetry.set_state("PAUSED","RUNNING","POOL_AI_TRACE",submit_enabled?"ARMED":"DISABLED");
           return gpu_ownership.run_opoi([&]{note_ai_gpu_pause();resident.reset();engine.reset();},[&]{
-            ai::PoolAiService::Capture result;result.answer=pool_h15->infer(prompt,tokens,request);
+            NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
+            ai::PoolAiService::Capture result;result.answer=pool_h15->infer(prompt,tokens,request,prompt_len);
             result.record=pool_h15->export_pool_capture();return result;
           },[]{});
         },[&](auto capture,const Hash&request,const Hash&response,const Hash&seed,auto path,auto previous){
@@ -1313,9 +1397,7 @@ int main(int argc,char **argv) {
     std::atomic_uint64_t ai_current_daa{service_rpc.providers_virtual_daa};
     const auto canonical_request_admission=[&](std::string_view id) {
       const auto result=ai_response_transport.request_admission(id,escrow_key,*service_identity);
-      auto prior=ai_current_daa.load(std::memory_order_relaxed);
-      while(prior<result.virtual_daa && !ai_current_daa.compare_exchange_weak(
-          prior,result.virtual_daa,std::memory_order_release,std::memory_order_relaxed)){}
+      advance_daa(ai_current_daa, result.virtual_daa);
       return result;
     };
 
@@ -1336,9 +1418,8 @@ int main(int argc,char **argv) {
       record_phase("assignment_rpc",monotonic_ns()-assignment_started_ns);
       if(!snapshot.providers_available)
         throw std::runtime_error("could not refresh authoritative AI service assignment before inference");
-      auto observed=ai_current_daa.load(std::memory_order_relaxed);
-      const auto refreshed_daa=std::max({observed,snapshot.providers_virtual_daa,request.daa});
-      ai_current_daa.store(refreshed_daa,std::memory_order_release);
+      const auto refreshed_daa = advance_daa(ai_current_daa,
+          std::max(snapshot.providers_virtual_daa, request.daa));
       std::string parse_error;
       const auto parsed_request = ai::parse_request(request.transaction, request.daa, &parse_error, "mainnet");
       if (!parsed_request) throw std::runtime_error("AiRequest changed or failed official parsing before service");
@@ -1349,7 +1430,7 @@ int main(int argc,char **argv) {
           existing->state==ai::ResponseState::Assigned || existing->state==ai::ResponseState::RequestValidated;
       if(h15_audits && unstarted && !h15_audits->response_for_request(parsed_request->request_hash)) {
         const auto rank=ai::sibling_request_rank(parsed_request->request_hash,escrow_key,*service_identity,0,
-            hex(official_model.data(),official_model.size()),snapshot.providers);
+            hex(active_model.data(),active_model.size()),snapshot.providers);
         if(rank) {
           const auto admission=canonical_request_admission(request.id);
           if(admission.state==ai::AiRequestAdmission::State::Awaiting) {
@@ -1400,6 +1481,7 @@ int main(int argc,char **argv) {
             }
           },
           [&] {
+            NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
             record_phase("gpu_preemption",monotonic_ns()-preemption_started_ns);
             const auto inference_started_ns=monotonic_ns();
             std::string answer;
@@ -1444,6 +1526,7 @@ int main(int argc,char **argv) {
               [&]{
                 record_phase("gpu_preemption",monotonic_ns()-preemption_started_ns);
                 const auto started=monotonic_ns();
+                NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
                 auto result=h15_audits->infer(prompt,tokens,hash);
                 record_phase("model_inference",monotonic_ns()-started);
                 return result;
@@ -1619,9 +1702,7 @@ int main(int argc,char **argv) {
                   <<" selected_chain="<<(block.has_verbosedata()&&block.verbosedata().ischainblock()?"true":"false")<<" finality=NOT_ASSERTED\n"<<std::flush;
             }
           }
-          auto prior=ai_current_daa.load(std::memory_order_relaxed);
-          while(prior<block.header().daascore()&&!ai_current_daa.compare_exchange_weak(
-              prior,block.header().daascore(),std::memory_order_release,std::memory_order_relaxed)) {}
+          advance_daa(ai_current_daa, block.header().daascore());
           const auto response_observed=ai_response_service->observe_block(block);
           if(response_observed)std::cout<<"AI_RESPONSE_CHAIN_OBSERVED count="<<response_observed
               <<" daa="<<block.header().daascore()<<" finality=NOT_CLAIMED\n"<<std::flush;
@@ -1986,12 +2067,14 @@ int main(int argc,char **argv) {
           sf.accepted_shares = st.accepted_shares;
           sf.rejected_shares = st.rejected_shares;
           sf.stale_shares = st.stale_shares;
+          sf.stale_share_replies = st.stale_share_replies;
           sf.duplicate_shares = st.duplicate_shares;
           sf.blocks_submitted = st.blocks_submitted;
           sf.pending_shares = st.pending_shares;
           sf.reconnect_count = st.reconnect_count;
           sf.challenges_passed = st.challenges_passed;
           sf.active_job_id = st.active_job_id;
+          sf.active_daa_score = st.active_daa_score;
           sf.window_seed_hex = st.window_seed_hex;
           sf.task_root_hex = st.task_root_hex;
           sf.last_error = st.last_error;
@@ -2043,13 +2126,10 @@ int main(int argc,char **argv) {
     std::uint64_t last_pool_nonce_fixed=0;
     std::uint64_t last_pool_nonce_mask=0;
     std::optional<stratum::StratumPoolJob> cached_pool_job;
-    std::optional<consensus::V5PadSpec> cached_v5_pad;
-    std::uint8_t cached_pad_tier = 255;
-    std::uint64_t cached_pad_daa = 0;
     std::string current_telemetry_gpu_activity;
     // This worker's admitted catalog is tier 0. Higher tiers must not enter it
     // until their model/tree/runtime and service routes are independently qualified.
-    const auto admitted_model=hex(official_model.data(),official_model.size());
+    const auto admitted_model=hex(active_model.data(),active_model.size());
     PomTierPolicy tier_policy({{admitted_model,0,true,true}});
     tier_policy.bind(gpu_uuid,admitted_model,ai_current_daa.load());
     PomAdmissionBackoff pom_admission;
@@ -2100,10 +2180,15 @@ int main(int argc,char **argv) {
       if(pool_ai&&stratum_client) {
         if(auto message=stratum_client->take_pool_ai()) {
           try {
-            auto result=pool_ai->handle(message->scope,pool_worker,message->wire);
-            const bool sent=stratum_client->submit_pool_ai_result(message->scope,result);
+            auto result = pool_ai->handle(message->scope, pool_worker, message->wire, message->job_daa,
+                [&] { return stratum_client->pool_ai_replay_yield_requested(); });
+            stratum_client->finish_pool_ai_replay(*message, false);
+            const bool sent=stratum_client->submit_pool_ai_result(message->scope,result,message->job_daa);
             std::cout<<"POOL_AI_RESULT sent="<<(sent?"true":"false")<<" scope_bound=true pool_signing_required=true\n"<<std::flush;
+          } catch (const ai::OpeningReplayYielded &) {
+            stratum_client->finish_pool_ai_replay(*message, true);
           }catch(const std::exception&){
+            stratum_client->finish_pool_ai_replay(*message, false);
             const bool declined=stratum_client->decline_pool_ai(*message);
             std::cout<<"POOL_AI_REQUEST_FAILED scope_bound=true empty_response_sent=false declined="<<(declined?"true":"false")<<"\n"<<std::flush;
           }
@@ -2207,14 +2292,11 @@ int main(int argc,char **argv) {
         } else {
           last_pool_generation = pool_job.generation;
         }
-        auto prior_daa = ai_current_daa.load(std::memory_order_relaxed);
-        while (prior_daa < pool_job.header.daa_score &&
-               !ai_current_daa.compare_exchange_weak(prior_daa, pool_job.header.daa_score,
-                                                     std::memory_order_release, std::memory_order_relaxed)) {}
+        advance_daa(ai_current_daa, pool_job.header.daa_score);
         try {
           const auto preparation_start_ns = monotonic_ns();
           const auto anchor = official_tier_anchor(pool_job.header.daa_score, pool_job.header.pom_tier);
-          if (anchor.root != official_root || anchor.chunks != gguf.chunk_count())
+          if (anchor.root != active_root || anchor.chunks != gguf.chunk_count())
             throw std::runtime_error("Stratum job DAA/tier selects a different installed model");
           if (pool_job.header.daa_score >= consensus::block_task_activation_daa &&
               pool_job.has_window_seed && !pool_job.has_task_root) {
@@ -2284,6 +2366,10 @@ int main(int argc,char **argv) {
             pool_nonce_exhausted=true;
             std::this_thread::sleep_for(std::chrono::milliseconds(25));continue;
           }
+          const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
+              active_model, active_root, gguf.chunk_count(), header.pom_tier,
+              v5 ? official_v5_pad(header.pom_tier, active_model, active_root, header.daa_score) : V5PadSpec{},
+              header.daa_score, pool_job.generation, gguf_owner, merkle_owner});
           ResidentSearchResult search;
           if (current_telemetry_gpu_activity != "CUDA_RESIDENT_SEARCH") {
             telemetry.set_gpu_activity("CUDA_RESIDENT_SEARCH");
@@ -2309,12 +2395,7 @@ int main(int argc,char **argv) {
                 if (stratum_client->current_generation() != pool_job.generation ||
                     stop.load(std::memory_order_relaxed) || pom_lifecycle.cancel_pom(pom_epoch)) return;
                 if (v5) {
-                  if (!cached_v5_pad || cached_pad_tier != header.pom_tier || cached_pad_daa != header.daa_score) {
-                    cached_v5_pad = official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score);
-                    cached_pad_tier = header.pom_tier;
-                    cached_pad_daa = header.daa_score;
-                  }
-                  const auto &pad = *cached_v5_pad;
+                  const auto &pad = walk_model->pad;
                   if (!resident->v5_ready_for(pad) &&
                       !resident->prepare_v5(pad, [&] {
                         return stop.load() || pom_lifecycle.cancel_pom(pom_epoch) ||
@@ -2364,128 +2445,187 @@ int main(int argc,char **argv) {
                     << " completed=" << search.completed << " kernel_ms=" << search.kernel_ms
                     << " rust_verification=PENDING\n" << std::flush;
           if (v5) {
-            const auto pad = official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score);
+            const auto &pad = walk_model->pad;
+            const auto tile_count = walk_model->chunk_count / 32;
             const auto seed = block_seed(pph, header.timestamp, winning_nonce, header.daa_score);
             const auto proof_begin_ns = monotonic_ns();
-            Walk diagnostic;
-            const bool diagnosed = gpu_ownership.run_pom([&] {
-              if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
-              if (!resident || !resident->v5_ready_for(pad)) throw std::runtime_error("H15 pad was released during witness");
-              diagnostic = resident->diagnose_v5(pph, header.timestamp, header.daa_score, winning_nonce);
-            });
-            if (!diagnosed) continue;
-            const auto final = final_state(diagnostic);
-            const auto pow = pom_pow_value_h3(final, pph);
-            const bool target_met = little_endian_leq(pow, eff_target);
-            if (target_met != expected_winner) throw std::runtime_error("H15 GPU/CPU target decision mismatch");
-            if (!target_met && startup_parity_verified) continue;
-            const auto diagnostic_end_ns = monotonic_ns();
-            for (const auto off : diagnostic.offsets) {
-              if (off < tile_count) merkle.prefetch_tile_path(off);
-            }
-            const auto prefetch_end_ns = monotonic_ns();
-            auto cpu_walk_future = std::async(std::launch::async, [&] {
-              return walk_v5_from_model(seed, tile_count, pad, [&](std::uint64_t tile) {
+            struct StalePoolProof { const char *stage; };
+            const auto require_current_generation = [&](const char *stage) {
+              if (stratum_client->current_generation() != pool_job.generation)
+                throw StalePoolProof{stage};
+            };
+            try {
+              require_current_generation("before_diagnostic");
+              Walk diagnostic;
+              const bool diagnosed = gpu_ownership.run_pom([&] {
+                if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
+                if (!resident || !resident->v5_ready_for(pad)) throw std::runtime_error("H15 pad was released during witness");
+                diagnostic = resident->diagnose_v5(pph, header.timestamp, header.daa_score, winning_nonce);
+              });
+              if (!diagnosed) continue;
+              const auto final = final_state(diagnostic);
+              const auto pow = pom_pow_value_h3(final, pph);
+              const bool target_met = little_endian_leq(pow, eff_target);
+              if (target_met != expected_winner) throw std::runtime_error("H15 GPU/CPU target decision mismatch");
+              if (!target_met && startup_parity_verified) continue;
+              const auto diagnostic_end_ns = monotonic_ns();
+              require_current_generation("before_gather");
+              for (const auto off : diagnostic.offsets) {
+                require_current_generation("prefetch");
+                if (off < tile_count) walk_model->tree->prefetch_tile_path(off);
+              }
+              const auto prefetch_end_ns = monotonic_ns();
+              auto cpu_walk_future = std::async(std::launch::async, [&] {
+                return walk_v5_from_model(seed, tile_count, pad, [&](std::uint64_t tile) {
+                  require_current_generation("cpu_replay");
+                  if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
+                  if (stop.load() || gpu_ownership.opoi_pending()) throw PrefetchCancelled("H15 witness preempted");
+                  std::array<std::uint8_t, tile_bytes> bytes;
+                  walk_model->weights->read_tile_into(tile, bytes);
+                  return bytes;
+                });
+              });
+              const auto cpu_launch_end_ns = monotonic_ns();
+              std::vector<consensus::ProofChunkTiming> chunk_timings;
+              const auto proof = prove_v5_from_walk_parallel(diagnostic, header.pom_tier, tile_count, [&](std::uint64_t tile) {
+                require_current_generation("gather_tiles");
                 if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
                 if (stop.load() || gpu_ownership.opoi_pending()) throw PrefetchCancelled("H15 witness preempted");
                 std::array<std::uint8_t, tile_bytes> bytes;
-                gguf.read_tile_into(tile, bytes);
+                walk_model->weights->read_tile_into(tile, bytes);
                 return bytes;
-              });
-            });
-            const auto proof = prove_v5_from_walk_parallel(diagnostic, header.pom_tier, tile_count, [&](std::uint64_t tile) {
-              if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
-              if (stop.load() || gpu_ownership.opoi_pending()) throw PrefetchCancelled("H15 witness preempted");
-              std::array<std::uint8_t, tile_bytes> bytes;
-              gguf.read_tile_into(tile, bytes);
-              return bytes;
-            }, [&](std::uint64_t tile) { return merkle.tile_path(tile); }, proof_threads);
-            const auto gather_end_ns = monotonic_ns();
-            const auto cpu_walk = cpu_walk_future.get();
-            if (diagnostic.states != cpu_walk.states || diagnostic.offsets != cpu_walk.offsets)
-              throw std::runtime_error("H15 CUDA/independent CPU parity mismatch");
-            const auto parity_end_ns = monotonic_ns();
-            const auto wire = borsh_v5_container(proof, final, pow);
-            const auto pack_end_ns = monotonic_ns();
-            std::osyncstream(std::cout) << "{\"event\":\"H15_PROOF_TIMING\",\"nonce\":" << winning_nonce
-              << ",\"threads\":" << proof_threads
-              << ",\"diagnostic_ms\":" << (diagnostic_end_ns - proof_begin_ns) / 1e6
-              << ",\"prefetch_ms\":" << (prefetch_end_ns - diagnostic_end_ns) / 1e6
-              << ",\"gather_and_launch_ms\":" << (gather_end_ns - prefetch_end_ns) / 1e6
-              << ",\"cpu_wait_ms\":" << (parity_end_ns - gather_end_ns) / 1e6
-              << ",\"pack_ms\":" << (pack_end_ns - parity_end_ns) / 1e6
-              << ",\"proof_total_ms\":" << (pack_end_ns - proof_begin_ns) / 1e6 << "}\n";
-            const ProofArtifactContext context{seed, gguf.chunk_count(), header.timestamp, winning_nonce,
-                header.daa_score, pool_job.generation, final, header.pom_tier, official_root, eff_target,
-                pph, response_digest, pow};
-            const auto artifacts = encode_proof_artifacts(context, diagnostic, wire.size());
-            const auto name = safe_name(pool_job.generation, winning_nonce);
-            const std::array<fs::path, 3> paths{outdir / (name + ".proof"), outdir / (name + ".context"), outdir / (name + ".trace")};
-            for (const auto &path : paths) if (fs::exists(path)) throw std::runtime_error("H15 proof artifact already exists");
-            {
-              std::ofstream f0(paths[0], std::ios::binary); put(f0, wire.data(), wire.size());
-              std::ofstream f1(paths[1], std::ios::binary); put(f1, artifacts.context_prefix.data(), artifacts.context_prefix.size());
-              std::ofstream f2(paths[2], std::ios::binary); put(f2, artifacts.trace.data(), artifacts.trace.size());
+              }, [&](std::uint64_t tile) {
+                require_current_generation("gather_paths");
+                return walk_model->tree->tile_path(tile);
+              }, proof_threads, &chunk_timings);
+              const auto gather_end_ns = monotonic_ns();
+            double tile_reader_ms=0, merkle_reader_ms=0;
+            for (std::size_t i = 0; i < chunk_timings.size(); ++i) {
+              const auto &chunk = chunk_timings[i];
+              tile_reader_ms += chunk.tile_ms;
+              merkle_reader_ms += chunk.path_ms;
+              if (!profile_chunks) continue;
+              std::osyncstream(std::cout) << "{\"event\":\"H15_PROOF_CHUNK\",\"nonce\":"
+                  << winning_nonce << ",\"chunk\":" << i << ",\"queue_ms\":" << chunk.queued_ms
+                  << ",\"tile_ms\":" << chunk.tile_ms << ",\"path_ms\":" << chunk.path_ms
+                  << ",\"finish_ms\":" << chunk.finish_ms << "}\n";
             }
-            RustProofVerifier::Result rust;
-            {
-              std::lock_guard lk(rust_verifier_mutex);
-              rust = rust_verifier.verify(artifacts.context_prefix, artifacts.trace, wire);
-            }
-            (void)rust;
-            release_verified_nonwinner_artifacts(paths, true, target_met);
-            startup_parity_verified = true;
-            telemetry.proof_completed();
-            telemetry.proof_rust_verified();
-            telemetry.proof_fresh(false);
-            std::osyncstream(std::cout) << "LIVE_H15_CUDA_NONCE=PASS nonce=" << winning_nonce
-                                        << " states=257 offsets=256 rust=PASS target_satisfied="
-                                        << (target_met ? "true" : "false") << "\n" << std::flush;
-            if (target_met) {
-              telemetry.target_satisfied();
-              if (!stratum_client->is_job_current(pool_job.generation, pool_job.job_id) ||
-                  stop.load(std::memory_order_relaxed) || pom_lifecycle.cancel_pom(pom_epoch)) {
-                telemetry.proof_stale();
-                std::osyncstream(std::cout) << "LIVE_CUDA_STALE_WINNER_VERIFIED generation=" << pool_job.generation
-                                            << " nonce=" << winning_nonce << " stage=submission_gate rust=PASS submit=DISABLED\n" << std::flush;
-                continue;
+              const auto cpu_walk = cpu_walk_future.get();
+              if (diagnostic.states != cpu_walk.states || diagnostic.offsets != cpu_walk.offsets)
+                throw std::runtime_error("H15 CUDA/independent CPU parity mismatch");
+              const auto parity_end_ns = monotonic_ns();
+              const auto wire = borsh_v5_container(proof, final, pow);
+              const auto pack_end_ns = monotonic_ns();
+              const ProofArtifactContext context{seed, walk_model->chunk_count, header.timestamp, winning_nonce,
+                  header.daa_score, pool_job.generation, final, walk_model->tier, walk_model->merkle_root, eff_target,
+                  pph, response_digest, pow};
+              const auto artifacts = encode_proof_artifacts(context, diagnostic, wire.size());
+              const auto name = safe_name(pool_job.generation, winning_nonce);
+              const std::array<fs::path, 3> paths{outdir / (name + ".proof"), outdir / (name + ".context"), outdir / (name + ".trace")};
+              for (const auto &path : paths) if (fs::exists(path)) throw std::runtime_error("H15 proof artifact already exists");
+              require_current_generation("before_artifact_write");
+              const auto artifact_start_ns = monotonic_ns();
+              {
+                std::ofstream f0(paths[0], std::ios::binary); put(f0, wire.data(), wire.size());
+                std::ofstream f1(paths[1], std::ios::binary); put(f1, artifacts.context_prefix.data(), artifacts.context_prefix.size());
+                std::ofstream f2(paths[2], std::ios::binary); put(f2, artifacts.trace.data(), artifacts.trace.size());
               }
-              if (!submit_enabled) {
-                std::osyncstream(std::cout) << "LIVE_SUBMIT=DISABLED_WINNER candidate_valid=true client_invoked=false\n" << std::flush;
-              } else if (!proof_audit_failed.load(std::memory_order_acquire)) {
-                auto solved_header = header;
-                solved_header.nonce = winning_nonce;
-                solved_header.pom_final_state = final;
-                solved_header.pom_tier = header.pom_tier;
-                solved_header.task_root = pool_job.task_root;
-                // Compact jobs disclose only the pre-PoW hash and work fields;
-                // the pool owns the complete block header and its final identity.
-                const auto solved_hash = pool_job.protocol_version == 4
-                    ? consensus::hash_header_override(solved_header, 0, 0, false, false,
-                        pool_job.header.daa_score >= consensus::block_task_activation_daa)
-                    : Hash{};
-                stratum::VerifiedPoolShare share;
-                share.job_generation = pool_job.generation;
-                share.job_id = pool_job.job_id;
-                share.protocol_version = pool_job.protocol_version;
-                share.nonce = winning_nonce;
-                share.daa_score = header.daa_score;
-                share.timestamp = header.timestamp;
-                share.final_state = final;
-                share.pre_pow = pph;
-                share.pow_value = pow;
-                share.effective_target = eff_target;
-                share.network_target = pool_job.network_target;
-                share.block_hash = solved_hash;
-                share.window_seed = pool_job.window_seed;
-                share.has_window_seed = pool_job.has_window_seed;
-                share.task_root = pool_job.task_root;
-                share.has_task_root = pool_job.has_task_root;
-                share.pom_proof_borsh = wire;
-                telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
-                const auto sub_id = stratum_client->submit_share(share);
-                telemetry.set_state("ACTIVE", "IDLE", "", sub_id ? "SUBMIT_SENT" : "STALE");
+              const auto artifact_end_ns = monotonic_ns();
+              RustProofVerifier::Result rust;
+              std::uint64_t rust_begin_ns;
+              {
+                std::lock_guard lk(rust_verifier_mutex);
+                require_current_generation("before_rust");
+                rust_begin_ns = monotonic_ns();
+                rust = rust_verifier.verify(artifacts.context_prefix, artifacts.trace, wire);
               }
+              (void)rust;
+              const auto rust_end_ns = monotonic_ns();
+              telemetry.record_proof_times((pack_end_ns - proof_begin_ns) / 1e6,
+                                           (rust_end_ns - rust_begin_ns) / 1e6);
+              std::osyncstream(std::cout) << "{\"event\":\"H15_PROOF_TIMING\",\"nonce\":" << winning_nonce
+                << ",\"threads\":" << proof_threads
+                << ",\"diagnostic_ms\":" << (diagnostic_end_ns - proof_begin_ns) / 1e6
+                << ",\"prefetch_ms\":" << (prefetch_end_ns - diagnostic_end_ns) / 1e6
+                << ",\"cpu_launch_ms\":" << (cpu_launch_end_ns - prefetch_end_ns) / 1e6
+                << ",\"proof_gather_ms\":" << (gather_end_ns - cpu_launch_end_ns) / 1e6
+                << ",\"gather_and_launch_ms\":" << (gather_end_ns - prefetch_end_ns) / 1e6
+                << ",\"cpu_wait_ms\":" << (parity_end_ns - gather_end_ns) / 1e6
+                << ",\"pack_ms\":" << (pack_end_ns - parity_end_ns) / 1e6
+                << ",\"tile_reader_thread_ms\":" << tile_reader_ms
+                << ",\"merkle_reader_thread_ms\":" << merkle_reader_ms
+                << ",\"artifact_write_ms\":" << (artifact_end_ns - artifact_start_ns) / 1e6
+                << ",\"rust_wait_ms\":" << (rust_begin_ns - artifact_end_ns) / 1e6
+                << ",\"rust_verify_ms\":" << (rust_end_ns - rust_begin_ns) / 1e6
+                << ",\"verified_total_ms\":" << (rust_end_ns - proof_begin_ns) / 1e6
+                << ",\"proof_total_ms\":" << (pack_end_ns - proof_begin_ns) / 1e6 << "}\n";
+
+              release_verified_nonwinner_artifacts(paths, true, target_met);
+              startup_parity_verified = true;
+              telemetry.proof_completed();
+              telemetry.proof_rust_verified();
+              std::osyncstream(std::cout) << "LIVE_H15_CUDA_NONCE=PASS nonce=" << winning_nonce
+                                          << " states=257 offsets=256 rust=PASS target_satisfied="
+                                          << (target_met ? "true" : "false") << "\n" << std::flush;
+              if (target_met) telemetry.target_satisfied();
+              require_current_generation("after_rust");
+              if (!target_met) telemetry.proof_fresh(false);
+              if (target_met) {
+                if (!stratum_client->is_job_current(pool_job.generation, pool_job.job_id) ||
+                    stop.load(std::memory_order_relaxed) || pom_lifecycle.cancel_pom(pom_epoch)) {
+                  require_current_generation("submission_gate");
+                  continue;
+                }
+                if (!submit_enabled) {
+                  telemetry.proof_fresh(false);
+                  std::osyncstream(std::cout) << "LIVE_SUBMIT=DISABLED_WINNER candidate_valid=true client_invoked=false\n" << std::flush;
+                } else if (!proof_audit_failed.load(std::memory_order_acquire)) {
+                  auto solved_header = header;
+                  solved_header.nonce = winning_nonce;
+                  solved_header.pom_final_state = final;
+                  solved_header.pom_tier = header.pom_tier;
+                  solved_header.task_root = pool_job.task_root;
+                  // Compact jobs disclose only the pre-PoW hash and work fields;
+                  // the pool owns the complete block header and its final identity.
+                  const auto solved_hash = pool_job.protocol_version == 4
+                      ? consensus::hash_header_override(solved_header, 0, 0, false, false,
+                          pool_job.header.daa_score >= consensus::block_task_activation_daa)
+                      : Hash{};
+                  stratum::VerifiedPoolShare share;
+                  share.job_generation = pool_job.generation;
+                  share.job_id = pool_job.job_id;
+                  share.protocol_version = pool_job.protocol_version;
+                  share.nonce = winning_nonce;
+                  share.daa_score = header.daa_score;
+                  share.timestamp = header.timestamp;
+                  share.final_state = final;
+                  share.pre_pow = pph;
+                  share.pow_value = pow;
+                  share.effective_target = eff_target;
+                  share.network_target = pool_job.network_target;
+                  share.block_hash = solved_hash;
+                  share.window_seed = pool_job.window_seed;
+                  share.has_window_seed = pool_job.has_window_seed;
+                  share.task_root = pool_job.task_root;
+                  share.has_task_root = pool_job.has_task_root;
+                  share.pom_proof_borsh = wire;
+                  share.walk_model = walk_model;
+                  telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
+                  bool stale_before_send = false;
+                  const auto sub_id = stratum_client->submit_share(share, &stale_before_send);
+                  if (stale_before_send) throw StalePoolProof{"submit_gate"};
+                  if (sub_id) telemetry.proof_fresh(false);
+                  telemetry.set_state("ACTIVE", "IDLE", "", sub_id ? "SUBMIT_SENT" : "STALE");
+                }
+              }
+            } catch (const StalePoolProof &stale) {
+              telemetry.proof_stale();
+              std::osyncstream(std::cout) << "LIVE_CUDA_STALE_PROOF generation=" << pool_job.generation
+                                          << " current_generation=" << stratum_client->current_generation()
+                                          << " nonce=" << winning_nonce << " stage=" << stale.stage
+                                          << " elapsed_ms=" << (monotonic_ns() - proof_begin_ns) / 1e6
+                                          << " submit=DISABLED\n" << std::flush;
+              continue;
             }
           }
         } catch (const PomVramAdmissionDenied &denied) {
@@ -2524,10 +2664,10 @@ int main(int argc,char **argv) {
             throw std::runtime_error("queued job payout/escrow request binding changed");
           active_prepared_template=&template_cache.get(job.fields.response_wire);
           active_block=&template_cache.cached_block();
-          if(!h15_audits)protocol::require_legacy_worker_era("mainnet", active_block->header().daascore());
+          if(!h15_audits && !native_h18_route)protocol::require_legacy_worker_era("mainnet", active_block->header().daascore());
           const auto &hdr=active_prepared_template->header;
           const auto anchor=official_tier_anchor(hdr.daa_score,hdr.pom_tier);
-          if(anchor.root!=official_root||anchor.chunks!=gguf.chunk_count())
+          if(anchor.root!=active_root||anchor.chunks!=gguf.chunk_count())
             throw std::runtime_error("live job DAA/tier selects a different installed model");
           if(active_prepared_template->target.zero)
             throw std::runtime_error("live job has invalid compact target");
@@ -2643,6 +2783,10 @@ int main(int argc,char **argv) {
         }
 #endif
         const std::uint64_t batch_count=nonce_limit==0?resident_batch_size:std::min<std::uint64_t>(256,nonce_limit-completed);
+        const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
+            active_model, active_root, gguf.chunk_count(), header.pom_tier,
+            v5 ? official_v5_pad(header.pom_tier, active_model, active_root, header.daa_score) : V5PadSpec{},
+            header.daa_score, job.generation, gguf_owner, merkle_owner});
         ResidentSearchResult search;
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
         auto ticket=gpu_work.reserve(MiningLane::Nvidia,job,pph,static_cast<std::uint32_t>(batch_count));
@@ -2679,7 +2823,7 @@ int main(int argc,char **argv) {
           }
           if(!job.lease.valid()||!queue.admission_allowed(job.generation)||(stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch))) return;
           if(v5){
-            const auto pad=official_v5_pad(header.pom_tier,official_model,official_root,header.daa_score);
+            const auto &pad = walk_model->pad;
             if(!resident->v5_ready_for(pad)&&!resident->prepare_v5(pad,[&]{return (stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||ai_requests.size()!=0||gpu_ownership.opoi_pending()||!live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token);}))return;
           }else if(resident->v5_pad_bytes())resident->release_v5();
           if(!job.lease.valid()||!queue.admission_allowed(job.generation)||(stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch))) return;
@@ -2716,7 +2860,8 @@ int main(int argc,char **argv) {
         std::cout<<(expected_winner?"LIVE_RESIDENT_TARGET=FOUND generation=":"LIVE_RESIDENT_PARITY=SAMPLE generation=")<<job.generation<<" nonce="<<winning_nonce
                  <<" completed="<<search.completed<<" kernel_ms="<<search.kernel_ms<<" rust_verification=PENDING\n"<<std::flush;
         if(v5) {
-          const auto pad=official_v5_pad(header.pom_tier,official_model,official_root,header.daa_score);
+          const auto &pad = walk_model->pad;
+          const auto tile_count = walk_model->chunk_count / 32;
           const auto seed=block_seed(pph,header.timestamp,winning_nonce,header.daa_score);
 
           const auto proof_begin_ns=monotonic_ns();
@@ -2737,7 +2882,7 @@ int main(int argc,char **argv) {
           const auto diagnostic_end_ns=monotonic_ns();
           // 2. Prefetch OS page cache for Merkle tree slabs immediately
           for(const auto off:diagnostic.offsets){
-            if(off<tile_count)merkle.prefetch_tile_path(off);
+            if(off<tile_count)walk_model->tree->prefetch_tile_path(off);
           }
 
           const auto prefetch_end_ns=monotonic_ns();
@@ -2746,17 +2891,26 @@ int main(int argc,char **argv) {
             return walk_v5_from_model(seed,tile_count,pad,[&](std::uint64_t tile){
               if(pom_lifecycle.cancel_pom(pom_epoch))throw PomPauseCancelled{};
             if(stop.load()||gpu_ownership.opoi_pending())throw PrefetchCancelled("H15 witness preempted");
-              std::array<std::uint8_t,tile_bytes> bytes;gguf.read_tile_into(tile,bytes);return bytes;
+              std::array<std::uint8_t,tile_bytes> bytes;walk_model->weights->read_tile_into(tile,bytes);return bytes;
             });
           });
 
           // 4. Concurrently build proof tiles & Merkle paths across 8 CPU worker threads
+          const auto cpu_launch_end_ns = monotonic_ns();
+          std::vector<consensus::ProofChunkTiming> chunk_timings;
           const auto proof=prove_v5_from_walk_parallel(diagnostic,header.pom_tier,tile_count,[&](std::uint64_t tile){
             if(pom_lifecycle.cancel_pom(pom_epoch))throw PomPauseCancelled{};
             if(stop.load()||gpu_ownership.opoi_pending())throw PrefetchCancelled("H15 witness preempted");
-            std::array<std::uint8_t,tile_bytes> bytes;gguf.read_tile_into(tile,bytes);return bytes;
-          },[&](std::uint64_t tile){return merkle.tile_path(tile);},proof_threads);
+            std::array<std::uint8_t,tile_bytes> bytes;walk_model->weights->read_tile_into(tile,bytes);return bytes;
+          },[&](std::uint64_t tile){return walk_model->tree->tile_path(tile);},proof_threads, profile_chunks ? &chunk_timings : nullptr);
           const auto gather_end_ns=monotonic_ns();
+          for (std::size_t i = 0; i < chunk_timings.size(); ++i) {
+            const auto &chunk = chunk_timings[i];
+            std::osyncstream(std::cout) << "{\"event\":\"H15_PROOF_CHUNK\",\"nonce\":"
+                << winning_nonce << ",\"chunk\":" << i << ",\"queue_ms\":" << chunk.queued_ms
+                << ",\"tile_ms\":" << chunk.tile_ms << ",\"path_ms\":" << chunk.path_ms
+                << ",\"finish_ms\":" << chunk.finish_ms << "}\n";
+          }
 
           // 5. Parity check with CPU consensus
           const auto cpu_walk=cpu_walk_future.get();
@@ -2768,7 +2922,7 @@ int main(int argc,char **argv) {
           const auto pack_end_ns=monotonic_ns();
 
           // Strict receipt: independent Rust verification precedes submission.
-          const ProofArtifactContext context{seed,gguf.chunk_count(),header.timestamp,winning_nonce,header.daa_score,job.generation,final,header.pom_tier,official_root,target.little_endian,pph,response_digest,pow};
+          const ProofArtifactContext context{seed,walk_model->chunk_count,header.timestamp,winning_nonce,header.daa_score,job.generation,final,walk_model->tier,walk_model->merkle_root,target.little_endian,pph,response_digest,pow};
           const auto artifacts=encode_proof_artifacts(context,diagnostic,wire.size());
           const auto name=safe_name(job.generation,winning_nonce);
           const std::array<fs::path,3> paths{outdir/(name+".proof"),outdir/(name+".context"),outdir/(name+".trace")};
@@ -2790,18 +2944,18 @@ int main(int argc,char **argv) {
             telemetry.target_satisfied();
             // Bounded backpressure: never create an unbounded submit queue.
             if(pending_h15_submit.valid())pending_h15_submit.get();
-            if(submit_enabled&&!proof_audit_failed.load(std::memory_order_acquire)&&job.lease.generation()==job.generation&&!(stop.load()||pom_lifecycle.cancel_pom(pom_epoch))&&ai_requests.size()==0&&!gpu_ownership.opoi_pending()&&live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)){
+            if(submit_enabled&&!proof_audit_failed.load(std::memory_order_acquire)&&job.lease.valid()&&job.lease.generation()==job.generation&&!(stop.load()||pom_lifecycle.cancel_pom(pom_epoch))&&ai_requests.size()==0&&!gpu_ownership.opoi_pending()&&live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)){
               network::VerifiedSubmission verified;
               verified.job_id=hex(response_digest.data(),response_digest.size());verified.generation=job.generation;verified.nonce=winning_nonce;
               verified.pom_verified=verified.model_verified=verified.merkle_verified=verified.header_seed_verified=verified.target_satisfied=verified.job_fresh=verified.generation_matches=verified.miner_configured=true;
               const std::string bytes(reinterpret_cast<const char*>(wire.data()),wire.size());
-              network::PomWinner winner{std::move(verified),header.daa_score,final,header.pom_tier,bytes};
+              network::PomWinner winner{std::move(verified),header.daa_score,final,header.pom_tier,bytes,walk_model};
               pending_h15_submit=std::async(std::launch::async,
                 [&,pom_epoch,block_copy=block,winner=std::move(winner),pay_copy=job.fields.pay_address,
-                   extra_copy=job.fields.extra_data,winning_nonce] {
+                   extra_copy=job.fields.extra_data,lease=job.lease,winning_nonce] {
               try {
                 if((stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||proof_audit_failed.load(std::memory_order_acquire)||gpu_ownership.opoi_pending())return;
-                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,true,std::chrono::seconds(5),[&]{return (stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||proof_audit_failed.load(std::memory_order_acquire)||gpu_ownership.opoi_pending();});
+                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,true,std::chrono::seconds(5),[&]{return !lease.valid()||(stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||proof_audit_failed.load(std::memory_order_acquire)||gpu_ownership.opoi_pending();});
                 std::osyncstream(std::cout)<<"LIVE_H15_SUBMIT_RESULT state="<<network::submission_state_name(result.state)<<" hash="<<result.block_hash<<"\n"<<std::flush;
                 const auto timing_value=[](const std::optional<double> &v){return v?std::to_string(*v):std::string("null");};
                 std::osyncstream(std::cout)<<"{\"event\":\"POM_SUBMISSION_TIMING\",\"clock\":\"steady_monotonic\",\"hash\":\""<<result.block_hash
@@ -2828,6 +2982,8 @@ int main(int argc,char **argv) {
             <<",\"threads\":"<<proof_threads
             <<",\"diagnostic_ms\":"<<(diagnostic_end_ns-proof_begin_ns)/1e6
             <<",\"prefetch_ms\":"<<(prefetch_end_ns-diagnostic_end_ns)/1e6
+            << ",\"cpu_launch_ms\":" << (cpu_launch_end_ns - prefetch_end_ns) / 1e6
+            << ",\"proof_gather_ms\":" << (gather_end_ns - cpu_launch_end_ns) / 1e6
             <<",\"gather_and_launch_ms\":"<<(gather_end_ns-prefetch_end_ns)/1e6
             <<",\"cpu_wait_ms\":"<<(parity_end_ns-gather_end_ns)/1e6
             <<",\"pack_ms\":"<<(pack_end_ns-parity_end_ns)/1e6
@@ -2888,10 +3044,10 @@ int main(int argc,char **argv) {
             std::sort(prefetched_slabs.begin(),end);
             const auto unique_end=std::unique(prefetched_slabs.begin(),end);
             for(auto it=prefetched_slabs.begin();it!=unique_end;++it)
-              merkle.prefetch_tile_path(*it*128);
+              walk_model->tree->prefetch_tile_path(*it*128);
           }
           // Preserve every canonical byte and the independent CPU/CUDA/Rust checks.
-          merkle.cache_tile_roots(sibling_roots);
+          walk_model->tree->cache_tile_roots(sibling_roots);
           end=monotonic_ns();cpu_end=thread_cpu_ns();profile_phase(job.generation,nonce,"gguf_gather",phase,end,
                         "\"tiles\":256,\"bytes\":262144",cpu_end-cpu_phase);
           p.gather_wall_ms=static_cast<double>(end-phase)/1.0e6;
@@ -3029,13 +3185,13 @@ int main(int argc,char **argv) {
           const auto proof_cpu_start_ns=thread_cpu_ns();
           std::uint64_t merkle_path_ns=0;
           std::uint64_t merkle_path_cpu_ns=0;
-          const auto merkle_cache_before=merkle.path_cache_stats();
+          const auto merkle_cache_before=walk_model->tree->path_cache_stats();
           auto proof=prove_v4_from_walk(walk,header.pom_tier,input.tiles,[&](std::uint64_t offset){
             const auto path_start=monotonic_ns();const auto path_cpu_start=thread_cpu_ns();
-            auto path=merkle.tile_path(offset);merkle_path_ns+=monotonic_ns()-path_start;
+            auto path=walk_model->tree->tile_path(offset);merkle_path_ns+=monotonic_ns()-path_start;
             merkle_path_cpu_ns+=thread_cpu_ns()-path_cpu_start;return path;});
           const auto after_proof_assembly_ns=monotonic_ns();
-          const auto merkle_cache_after=merkle.path_cache_stats();
+          const auto merkle_cache_after=walk_model->tree->path_cache_stats();
           profile_phase(job.generation,nonce,"merkle_paths",proof_start_ns,proof_start_ns+merkle_path_ns,
                         "\"path_count\":256,\"cache_hits\":"+
                         std::to_string(merkle_cache_after.hits-merkle_cache_before.hits)+",\"cache_misses\":"+
@@ -3066,8 +3222,8 @@ int main(int argc,char **argv) {
           const auto name=safe_name(job.generation,nonce);const auto proof_path=outdir/(name+".proof");
           const auto context_path=outdir/(name+".context");const auto trace_path=outdir/(name+".trace");
           for(const auto &p:{proof_path,context_path,trace_path}) if(fs::exists(p)) throw std::runtime_error("refusing to overwrite existing live proof artifact");
-          const ProofArtifactContext artifact_context{seed,gguf.chunk_count(),header.timestamp,nonce,
-              header.daa_score,job.generation,final,header.pom_tier,official_root,target.little_endian,
+          const ProofArtifactContext artifact_context{seed,walk_model->chunk_count,header.timestamp,nonce,
+              header.daa_score,job.generation,final,walk_model->tier,walk_model->merkle_root,target.little_endian,
               pph,response_digest,pow};
           const auto artifacts=encode_proof_artifacts(artifact_context,walk,wire.size());
           bool artifacts_written_to_disk=false;
@@ -3156,7 +3312,7 @@ int main(int argc,char **argv) {
                 job.fields.pay_address==pay&&opoi::valid_coinbase_extra_data(job.fields.extra_data,extra);
             const std::string proof_bytes(reinterpret_cast<const char*>(wire.data()),wire.size());
             network::PomWinner winner{std::move(verified),header.daa_score,final,
-                                      header.pom_tier,proof_bytes};
+                                      header.pom_tier,proof_bytes,walk_model};
             telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
             const auto result=[&] {
               try {

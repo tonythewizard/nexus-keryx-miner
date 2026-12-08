@@ -2,7 +2,7 @@
 """Add bounded, length-aware generation entry points to a verified wrapper.
 
 The upstream source stays unchanged. The generated source retains the legacy
-exports and all upstream notices; only the tokenizer byte lengths differ.
+exports and all upstream notices. The untraced DeepSeek path renders its chat turn.
 """
 import argparse
 import hashlib
@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 def transform(source: str) -> str:
+    source = '#include "keryx/nexus/inference_prompt.hpp"\n' + source
     for name, traced in (("generate", False), ("generate_traced", True)):
         marker = "KERYX_EXPORT int keryx_llama_" + name + "("
         if source.count(marker) != 1:
@@ -43,6 +44,19 @@ KERYX_EXPORT int keryx_llama_generate_traced(KeryxLlama* h, const char* prompt,
 }
 '''
         else:
+            tokenizer = "    std::vector<llama_token> toks(prompt_len + 16);"
+            if body.count(tokenizer) != 1:
+                raise ValueError("unrecognized untraced tokenizer buffer")
+            body = body.replace(tokenizer, '''    std::string formatted;
+    char architecture[32] = {};
+    using namespace keryx::nexus::inference_prompt;
+    if (llama_model_meta_val_str(h->model, "general.architecture", architecture, sizeof(architecture)) > 0 &&
+        std::strcmp(architecture, "deepseek41") == 0) {
+        formatted = deepseek41_chat(std::string_view(prompt, prompt_len));
+        prompt = formatted.data();
+        prompt_len = formatted.size();
+    }
+''' + tokenizer)
             legacy = '''
 KERYX_EXPORT int keryx_llama_generate(KeryxLlama* h, const char* prompt,
     int max_tokens, char* out, int cap) {

@@ -17,6 +17,8 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 namespace keryx::nexus::consensus {
 namespace {
 
@@ -97,45 +99,91 @@ struct CudaResidentSearch::Impl {
     check(cuCtxSetCurrent(ctx.value),"bind shared primary context");resources.context=ctx.value;
     check(cuCtxSynchronize(),"synchronize shared primary context");
     const auto &canonical=gguf.canonical_tensors();
-    if(tensors.size()!=canonical.size()||tensors.empty()||tensors.size()>65535)throw std::runtime_error("canonical resident tensor count mismatch");
-    std::vector<std::uint64_t> host_bases,host_offsets,host_prefix{0};
-    std::size_t host_uploaded=0,borrowed=0;
-    if(canonical_blob) {
-      std::vector<CanonicalTensorSlot> slots;slots.reserve(tensors.size());
-      for(const auto &t:tensors)slots.push_back({t.address,t.bytes,t.device});
-      if(!canonical_blob_matches(slots,canonical_blob->address,canonical_blob->bytes) ||
-          canonical_blob->bytes!=gguf.chunk_count()*32)
-        throw std::runtime_error("engine canonical blob does not match the GGUF layout");
-      CUcontext owner{};int ordinal=-1;
-      check(cuPointerGetAttribute(&owner,CU_POINTER_ATTRIBUTE_CONTEXT,canonical_blob->address),"canonical blob context");
-      check(cuPointerGetAttribute(&ordinal,CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,canonical_blob->address),"canonical blob device");
-      if(owner!=ctx.value || ordinal!=0)throw std::runtime_error("canonical blob belongs to another device/context");
+    if(canonical.empty()||canonical.size()>65535||tensors.empty())throw std::runtime_error("canonical resident tensor count mismatch");
+    std::unordered_map<std::string_view, std::pair<const opoi::ResidentTensor*, std::size_t>> by_name;
+    by_name.reserve(tensors.size());
+    for(const auto &t:tensors){
+      auto &slot=by_name[t.name];
+      slot.first=&t;
+      ++slot.second;
     }
-    for(std::size_t i=0;i<tensors.size();++i){const auto &t=tensors[i];const auto &g=canonical[i];
-      if(t.name!=g.name||t.bytes!=g.bytes||!t.address)throw std::runtime_error("resident tensor name/size mismatch");
-      const auto chunks=t.bytes/32;if(!chunks)continue;
-      CUdeviceptr ptr=t.address;
-      if(t.device){CUcontext owner{};int ordinal=-1;
+    struct PlannedTensor {
+      const model::Tensor *gguf_tensor{};
+      const opoi::ResidentTensor *resident{};
+    };
+    std::vector<PlannedTensor> plan;
+    plan.reserve(canonical.size());
+    std::vector<CanonicalTensorSlot> planned_slots;
+    planned_slots.reserve(canonical.size());
+    for(const auto &g:canonical){
+      const opoi::ResidentTensor *matched=nullptr;
+      if(auto it=by_name.find(g.name); it!=by_name.end() && it->second.second==1 &&
+          it->second.first->bytes==g.bytes && it->second.first->address!=0){
+        matched=it->second.first;
+      }
+      plan.push_back({&g, matched});
+      planned_slots.push_back(matched ? CanonicalTensorSlot{matched->address, matched->bytes, matched->device}
+                                      : CanonicalTensorSlot{0, g.bytes, false});
+    }
+    std::vector<std::uint64_t> host_bases,host_offsets,host_prefix{0};
+    std::size_t host_uploaded=0,borrowed=0,gguf_uploaded=0;
+    const std::uint64_t max_upload_bytes = (gguf.chunk_count() * 32ULL) / 4ULL;
+    if(canonical_blob) {
+      if(!canonical_blob_matches(planned_slots,canonical_blob->address,canonical_blob->bytes) ||
+          canonical_blob->bytes!=gguf.chunk_count()*32) {
+        canonical_blob.reset();
+      } else {
+        CUcontext owner{};int ordinal=-1;
+        check(cuPointerGetAttribute(&owner,CU_POINTER_ATTRIBUTE_CONTEXT,canonical_blob->address),"canonical blob context");
+        check(cuPointerGetAttribute(&ordinal,CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,canonical_blob->address),"canonical blob device");
+        if(owner!=ctx.value || ordinal!=0)throw std::runtime_error("canonical blob belongs to another device/context");
+      }
+    }
+    platform::ReadOnlyFile canonical_file(gguf.path());
+    for(const auto &entry:plan){
+      const auto &g=*entry.gguf_tensor;
+      const auto chunks=g.bytes/32;if(!chunks)continue;
+      const std::uint64_t upload_bytes=chunks*32;
+      CUdeviceptr ptr=0;
+      if(entry.resident && entry.resident->device){
+        ptr=entry.resident->address;
+        CUcontext owner{};int ordinal=-1;
         check(cuPointerGetAttribute(&owner,CU_POINTER_ATTRIBUTE_CONTEXT,ptr),"tensor context");
         check(cuPointerGetAttribute(&ordinal,CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL,ptr),"tensor device");
-        if(owner!=ctx.value||ordinal!=0)throw std::runtime_error("resident tensor belongs to an unauthorized context/device");++borrowed;
+        if(owner!=ctx.value||ordinal!=0)throw std::runtime_error("resident tensor belongs to an unauthorized context/device");
+        ++borrowed;
         if(canonical_blob) {
           const auto at=canonical_blob->address+host_prefix.back()*32;
-          if(at!=ptr)check(cuMemcpyDtoD(at,ptr,chunks*32),"fill engine canonical device slot");
+          if(at!=ptr)check(cuMemcpyDtoD(at,ptr,upload_bytes),"fill engine canonical device slot");
           ptr=at;
         }
-      }else{
-        // Official Qwen model has exactly one CPU embedding tensor; no full GGUF duplication.
-        if(!canonical_blob && (host_uploaded||t.name!="token_embd.weight"||t.bytes!=699269120))
-          throw std::runtime_error("unexpected host resident tensor: "+t.name+" bytes="+std::to_string(t.bytes));
+      }else if(entry.resident){
+        if(!canonical_blob && host_uploaded + upload_bytes > max_upload_bytes)
+          throw std::runtime_error("host resident tensor upload exceeds 25% budget: "+g.name+" bytes="+std::to_string(upload_bytes));
         if(canonical_blob) {
           ptr=canonical_blob->address+host_prefix.back()*32;
         } else {
           std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"resident upload VRAM budget");
-          require_pom_vram({t.bytes,0,free});
-          uploads.emplace_back();uploads.back().allocate(t.bytes);ptr=uploads.back().ptr;
+          require_pom_vram({upload_bytes,0,free});
+          uploads.emplace_back();uploads.back().allocate(upload_bytes);ptr=uploads.back().ptr;
         }
-        check(cuMemcpyHtoD(ptr,reinterpret_cast<const void*>(t.address),t.bytes),"upload CPU resident tensor");host_uploaded+=t.bytes;
+        check(cuMemcpyHtoD(ptr,reinterpret_cast<const void*>(entry.resident->address),upload_bytes),"upload CPU resident tensor");
+        host_uploaded+=upload_bytes;
+      }else{
+        if(!canonical_blob && host_uploaded + upload_bytes > max_upload_bytes)
+          throw std::runtime_error("canonical GGUF fallback upload exceeds 25% budget: "+g.name+" bytes="+std::to_string(upload_bytes));
+        if(canonical_blob) {
+          ptr=canonical_blob->address+host_prefix.back()*32;
+        } else {
+          std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"resident fallback upload VRAM budget");
+          require_pom_vram({upload_bytes,0,free});
+          uploads.emplace_back();uploads.back().allocate(upload_bytes);ptr=uploads.back().ptr;
+        }
+        std::vector<std::uint8_t> buf(upload_bytes);
+        canonical_file.read_at(buf.data(), buf.size(), gguf.tensor_data_offset()+g.data_offset);
+        check(cuMemcpyHtoD(ptr,buf.data(),buf.size()),"upload canonical GGUF fallback tensor");
+        host_uploaded+=upload_bytes;
+        gguf_uploaded+=upload_bytes;
       }
       host_bases.push_back(ptr);host_offsets.push_back(gguf.tensor_data_offset()+g.data_offset);host_prefix.push_back(host_prefix.back()+chunks);
     }
@@ -144,7 +192,7 @@ struct CudaResidentSearch::Impl {
     tensor_count=static_cast<std::uint32_t>(host_bases.size());tiles=host_prefix.back()/32;
     reciprocal=std::numeric_limits<std::uint64_t>::max()/tiles;
     // Verify canonical bytes at EVERY tensor boundary and 129 deterministic samples.
-    platform::ReadOnlyFile canonical_file(gguf.path());
+    (void)gguf_uploaded;
     auto compare_chunk=[&](std::uint64_t chunk){
       const auto j=static_cast<std::size_t>(std::upper_bound(host_prefix.begin(),host_prefix.end(),chunk)-host_prefix.begin()-1);
       std::array<std::uint8_t,32> gpu{},expected{};

@@ -1,4 +1,5 @@
 #include "keryx/nexus/consensus/pom_v5.hpp"
+#include "keryx/nexus/ai_service.hpp"
 #include "keryx/nexus/gguf_reader.hpp"
 #include "keryx/nexus/gpu_preemption.hpp"
 #ifdef NEXUS_TEST_HAS_CUDA
@@ -26,13 +27,13 @@ void string(std::ostream&o,std::string_view s){put(o,s.size(),8);o.write(s.data(
 std::string hex(std::span<const std::uint8_t> b){constexpr char d[]="0123456789abcdef";std::string s;for(auto v:b){s+=d[v>>4];s+=d[v&15];}return s;}
 void artifact(const fs::path&path,std::uint8_t tier,const Hash&model,const Hash&root,std::uint64_t chunks,
               const V5PadSpec&pad,const Hash&pph,std::uint64_t timestamp,std::uint64_t nonce,
-              const Walk&w,const V5Proof&proof) {
-  Hash target{};target.fill(255);const auto seed=block_seed(pph,timestamp,nonce,pom_v5_activation_daa);
+              const Walk&w,const V5Proof&proof,std::uint64_t daa=pom_v5_activation_daa) {
+  Hash target{};target.fill(255);const auto seed=block_seed(pph,timestamp,nonce,daa);
   const auto wire=borsh_v5_container(proof,final_state(w),pom_pow_value_h3(final_state(w),pph));
   std::ofstream out(path,std::ios::binary);require(bool(out),"cannot create v5 artifact");out.write("NXV5",4);put(out,tier,1);
   out.write(reinterpret_cast<const char*>(model.data()),32);out.write(reinterpret_cast<const char*>(root.data()),32);
   put(out,chunks,8);put(out,pad.tiles,8);put(out,seed,8);out.write(reinterpret_cast<const char*>(pph.data()),32);
-  out.write(reinterpret_cast<const char*>(target.data()),32);put(out,timestamp,8);put(out,nonce,8);put(out,pom_v5_activation_daa,8);
+  out.write(reinterpret_cast<const char*>(target.data()),32);put(out,timestamp,8);put(out,nonce,8);put(out,daa,8);
   put(out,w.states.size(),4);put(out,w.offsets.size(),4);
   for(const auto&s:w.states)out.write(reinterpret_cast<const char*>(s.data()),tile_bytes);
   for(auto off:w.offsets)put(out,off,8);put(out,wire.size(),4);out.write(reinterpret_cast<const char*>(wire.data()),static_cast<std::streamsize>(wire.size()));
@@ -58,7 +59,40 @@ void write_gguf(const fs::path&p,const std::vector<std::uint8_t>&data) {
   o.write(reinterpret_cast<const char*>(data.data()),static_cast<std::streamsize>(data.size()));
 }
 void cpu(const fs::path&dir) {
+  const auto kev = official_tier_anchor(h18_activation_daa, 0);
+  require(hex(kev.root) == "b3146921a41af0b923e6c8a8d9ec4deb8bea8c62c751d8fb69ba2f43c7c1572f"
+              && kev.chunks == 139'775'936,
+          "H18 Kev-4B anchor");
+  require(official_tier_anchor(h18_activation_daa - 1, 0).root != kev.root,
+          "H18 anchor activated early");
   Hash m{},r{};m.fill(7);r.fill(9);auto pad=official_v5_pad(1,m,r);
+  require(official_v5_pad(0, m, kev.root, h18_activation_daa - 1).tiles == 434176,
+          "H16 Tier 0 pad before H18");
+  require(official_v5_pad(0, m, kev.root, h18_activation_daa).tiles == 2345984,
+          "H18 Tier 0 pad");
+  require(official_tier_anchor(h18_activation_daa, 7).chunks == 4'325'058'544
+              && official_v5_pad(7, m, r, h18_activation_daa).tiles == 9437184,
+          "H18 Tier 7 anchor and pad");
+  rejected([&]{(void)official_v5_pad(7, m, r, h18_activation_daa - 1);},
+           "H18-only Tier 7 pad accepted early");
+  rejected([&]{(void)official_tier_anchor(h18_activation_daa, 8);},
+           "invalid H18 anchor accepted");
+  for (const auto network : {PomNetwork::mainnet, PomNetwork::testnet}) {
+    const auto gate = network == PomNetwork::mainnet ? h18_activation_daa : 3'000;
+    require(official_v5_pad(0, m, r, gate - 1, network).tiles == 434176,
+            "pre-H18 pad margin");
+    for (const auto daa : {gate, gate + 1}) {
+      for (std::uint8_t tier = 0; tier < v5_pad_tiles_by_tier_h18.size(); ++tier) {
+        require(official_v5_pad(tier, m, r, daa, network).tiles == v5_pad_tiles_by_tier_h18[tier],
+                "H18 pad schedule boundary");
+      }
+      rejected([&]{(void)official_v5_pad(8, m, r, daa, network);}, "invalid H18 pad tier");
+    }
+  }
+  rejected([&]{(void)official_v5_pad(0, m, r, 0, PomNetwork::testnet);}, "testnet v5 before H15");
+  for (const auto network : {PomNetwork::simnet, PomNetwork::devnet}) {
+    rejected([&]{(void)official_v5_pad(0, m, r, UINT64_MAX, network);}, "disabled PoM v5");
+  }
   require(hex(pad.seed)=="cb678ed7a91fb53d40ad3b966d0219e92c75ead7761d6404bd533cc7ddf34f96","v5 pad seed vector");
   require(hex(v5_pad_entry(pad.seed,5))=="0601327f5974ca61e9a78cd447afdda4cd64050bac6ddf552ce1a165f04727e0","v5 pad entry vector");
   require(hex(blake3_hash(v5_pad_tile(pad.seed,3)))=="fa8d888e763b63542c23ad2a3e2ac715bf180f51f6b0c357a0399595593d55c2","v5 pad tile vector");
@@ -72,7 +106,10 @@ void cpu(const fs::path&dir) {
     pad=official_v5_pad(0,m,r);pad.tiles=count;const auto nonce=123+count;
     const auto built=prove_v5_from_model(block_seed(pph,timestamp,nonce,pom_v5_activation_daa),0,64,pad,read,[&](auto t){return path(all,t);});
     for(unsigned threads:{1U,2U,4U,8U}) {
-      const auto par_proof=prove_v5_from_walk_parallel(built.walk,0,64,read,[&](auto t){return path(all,t);},threads);
+      std::vector<ProofChunkTiming> timings;
+      const auto par_proof=prove_v5_from_walk_parallel(built.walk,0,64,read,[&](auto t){return path(all,t);},threads,&timings);
+      require(timings.size()==threads,"missing proof chunk timings");
+      for(const auto &sample:timings) require(sample.finish_ms>=sample.tile_ms+sample.path_ms,"invalid chunk timing");
       require(borsh_v5_container(par_proof,final_state(built.walk),pph)==borsh_v5_container(built.proof,final_state(built.walk),pph),"parallel proof wire mismatch");
     }
     rejected([&]{prove_v5_from_walk_parallel(built.walk,0,64,[](auto)->std::array<std::uint8_t,tile_bytes>{throw std::runtime_error("injected read error");},[&](auto t){return path(all,t);},8);},"parallel reader failure ignored");
@@ -82,24 +119,37 @@ void cpu(const fs::path&dir) {
     bad.paths[static_cast<std::size_t>(it-bad.tiles.begin())].push_back({});
     rejected([&]{(void)borsh_v5_container(bad,0,pph);},"nonempty pad proof path accepted");
   }
+  constexpr std::uint8_t h18_tier = 7;
+  constexpr std::uint64_t h18_nonce = 171205001;
+  auto h18_pad = official_v5_pad(h18_tier, m, r, h18_activation_daa);
+  h18_pad.tiles = 61;
+  const auto h18_walk = walk_v5_from_model(
+      block_seed(pph, timestamp, h18_nonce, h18_activation_daa), 64, h18_pad, read);
+  const auto h18_proof = prove_v5_from_walk_parallel(
+      h18_walk, h18_tier, 64, read, [&](auto tile) { return path(all, tile); });
+  artifact(dir / "cpu-h18.bin", h18_tier, m, r, data.size() / 32, h18_pad, pph,
+           timestamp, h18_nonce, h18_walk, h18_proof, h18_activation_daa);
   write_gguf(dir/"synthetic.gguf",data);
-  std::cout<<"V5_CPU=PASS official_vectors=3 complete_walks=3 odd_tail=true invalid_inputs=rejected\n";
+  std::cout<<"V5_CPU=PASS official_vectors=3 complete_walks=4 odd_tail=true invalid_inputs=rejected\n";
 }
-void cpu_real(const fs::path&dir,const fs::path&model_path,const fs::path&tree,const fs::path&metadata) {
+void cpu_real(const fs::path&dir,const fs::path&model_path,const fs::path&tree,const fs::path&metadata,
+              std::uint64_t daa) {
   model::ReadOnlyGguf model(model_path);
-  const Hash id{0xbd,0x34,0x56,0x8c,0xd8,0x9f,0x5f,0x19,0xc6,0xc3,0xa6,0xe1,0xa6,0x1b,0x92,0x9b,0xc8,0x68,0x70,0x94,0x09,0xea,0xad,0x8e,0x67,0x2d,0x85,0xf3,0xc1,0xeb,0x57,0x10};
-  const auto root=official_tier_anchor(h14_activation_daa,0).root;
-  (void)model.verify_sidecar(tree,metadata,id,root,203469888);
-  model::SparseMerkleIndex merkle(model,tree,false);const auto pad=official_v5_pad(0,id,root);
+  const Hash legacy_id{0xbd,0x34,0x56,0x8c,0xd8,0x9f,0x5f,0x19,0xc6,0xc3,0xa6,0xe1,0xa6,0x1b,0x92,0x9b,0xc8,0x68,0x70,0x94,0x09,0xea,0xad,0x8e,0x67,0x2d,0x85,0xf3,0xc1,0xeb,0x57,0x10};
+  const auto id = daa >= h18_activation_daa ? ai::kev_4b_model_id : legacy_id;
+  const auto anchor = official_tier_anchor(daa, 0);
+  (void)model.verify_sidecar(tree,metadata,id,anchor.root,anchor.chunks);
+  model::SparseMerkleIndex merkle(model,tree,false);
+  const auto pad=official_v5_pad(0,id,anchor.root,daa);
   Hash pph{};pph.fill(42);const auto timestamp=1700000123ULL;
   for(unsigned i=0;i<3;++i){const auto nonce=1234+i;
-    const auto built=prove_v5_from_model(block_seed(pph,timestamp,nonce,pom_v5_activation_daa),0,model.chunk_count()/32,pad,
+    const auto built=prove_v5_from_model(block_seed(pph,timestamp,nonce,daa),0,model.chunk_count()/32,pad,
       [&](auto off){std::array<std::uint8_t,tile_bytes>b{};model.read_tile_into(off,b);return b;},[&](auto off){return merkle.tile_path(off);});
     const auto par_proof=prove_v5_from_walk_parallel(built.walk,0,model.chunk_count()/32,
       [&](auto off){std::array<std::uint8_t,tile_bytes>b{};model.read_tile_into(off,b);return b;},[&](auto off){return merkle.tile_path(off);},8);
     require(par_proof.tiles==built.proof.tiles,"real parallel proof tiles mismatch");
     require(par_proof.paths==built.proof.paths,"real parallel proof paths mismatch");
-    artifact(dir/("real-cpu-"+std::to_string(i)+".bin"),0,id,root,model.chunk_count(),pad,pph,timestamp,nonce,built.walk,built.proof);
+    artifact(dir/("real-cpu-"+std::to_string(i)+".bin"),0,id,anchor.root,model.chunk_count(),pad,pph,timestamp,nonce,built.walk,built.proof,daa);
   }
   std::cout<<"V5_REAL_CPU=PASS complete_walks=3 official_pad_tiles="<<pad.tiles<<" submission=DISABLED\n";
 }
@@ -225,7 +275,12 @@ int main(int argc,char**argv){try {
   require(argc>=3,"usage: v5-test --cpu|--gpu DIR | --gpu-real DIR MODEL TREE META");const fs::path dir=argv[2];fs::create_directories(dir);
   const std::string mode=argv[1];
   if(mode=="--cpu"){require(argc==3,"unexpected CPU arguments");cpu(dir);return 0;}
-  if(mode=="--cpu-real"){require(argc==6,"missing real model/tree/meta");cpu_real(dir,argv[3],argv[4],argv[5]);return 0;}
+  if(mode=="--cpu-real" || mode=="--cpu-real-h18"){
+    require(argc==6,"missing real model/tree/meta");
+    cpu_real(dir,argv[3],argv[4],argv[5],
+             mode=="--cpu-real-h18" ? h18_activation_daa : pom_v5_activation_daa);
+    return 0;
+  }
 #ifdef NEXUS_TEST_HAS_CUDA
   if(mode=="--gpu"){require(argc==3,"unexpected GPU arguments");gpu(dir,dir/"synthetic.gguf",{},{},false);return 0;}
   if(mode=="--gpu-real"){require(argc==6,"missing real model/tree/meta");gpu(dir,argv[3],argv[4],argv[5],true);return 0;}

@@ -47,9 +47,12 @@ struct ResidentTensor {
 // Borrowed engine allocation; valid only while the runtime model is alive.
 struct CanonicalWeightBlob {std::uintptr_t address{};std::size_t bytes{};};
 
+enum class StockLlamaModel { qwen35, kev4b };
+
 class StockLlamaRuntime final {
 public:
-  StockLlamaRuntime(std::string library_path, std::string gguf_path);
+  StockLlamaRuntime(std::string library_path, std::string gguf_path,
+                    StockLlamaModel model = StockLlamaModel::qwen35);
   ~StockLlamaRuntime();
   StockLlamaRuntime(StockLlamaRuntime &&) noexcept;
   StockLlamaRuntime &operator=(StockLlamaRuntime &&) noexcept;
@@ -64,6 +67,11 @@ public:
   // logged or persisted by this adapter. The caller must own CUDA and enforce request deadlines.
   std::string infer(std::string_view prompt, std::uint32_t max_tokens);
   TracedGeneration trace_tokens(std::span<const std::int32_t> tokens);
+  KevDecisionTrace trace_kev(std::span<const std::int32_t> tokens, std::size_t options);
+  void configure_kev(std::span<const std::uint8_t> manifest,
+                     std::span<const std::uint8_t> manifest_plan,
+                     std::uint32_t positions);
+  KevDecisionTrace trace_kev_plan(std::span<const std::uint8_t> plan);
   std::vector<std::vector<std::uint8_t>> replay_trace_multi(const TracedGeneration &capture,
       std::span<const std::pair<std::uint32_t,std::uint32_t>> captures,std::uint32_t slot_bytes);
   std::uint32_t configure_sequence(std::span<const SequenceLayer> layers,std::uint32_t n_attn,
@@ -95,6 +103,7 @@ public:
   std::int64_t pom_mine_v5(const std::uint64_t p[4], const std::uint64_t s[4], const std::uint64_t t[4],
                            std::uint64_t timestamp, std::uint64_t start_nonce, std::uint32_t batch,
                            const std::uint64_t pad_seed[4], std::uint64_t pad_tiles);
+  bool supports_pad_release() const noexcept;
   void pom_release_pad();
 
 private:

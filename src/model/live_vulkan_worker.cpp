@@ -1,3 +1,4 @@
+#include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/developer_config.hpp"
 #include "keryx/nexus/platform/vulkan_device_binding.hpp"
 #include "keryx/nexus/gguf_reader.hpp"
@@ -282,7 +283,18 @@ Hash trace_stratum_window_task_root(opoi::StockLlamaRuntime &runtime,
 
 } // namespace
 
+namespace keryx::nexus::platform {
+int probe_opencl_device(std::string_view identity);
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "--opencl-probe") {
+    if (argc != 3) {
+      std::cerr << "usage: nexus-live-vulkan-worker --opencl-probe pci:dddd:bb:ss.f\n";
+      return 2;
+    }
+    return keryx::nexus::platform::probe_opencl_device(argv[2]);
+  }
   std::signal(SIGINT, request_stop);
   std::signal(SIGTERM, request_stop);
 
@@ -296,6 +308,7 @@ int main(int argc, char **argv) {
                                              : home_path / "nexus-keryx-miner";
 
   _putenv_s("NEXUS_AI_BACKEND", "vulkan");
+  _putenv_s("NEXUS_VK_REQUIRE_SHARED", "1");
   if (!std::getenv("NEXUS_DATA_DIR")) {
     _putenv_s("NEXUS_DATA_DIR", default_data_dir.string().c_str());
   }
@@ -305,10 +318,12 @@ int main(int argc, char **argv) {
   fs::path default_data_dir = home_path / "Scaricati" / "KERYX-NEXUS-RECOVERY";
 
   setenv("NEXUS_AI_BACKEND", "vulkan", 1);
+  setenv("NEXUS_VK_REQUIRE_SHARED", "1", 1);
   if (!std::getenv("NEXUS_DATA_DIR")) {
     setenv("NEXUS_DATA_DIR", default_data_dir.string().c_str(), 1);
   }
-  if (!std::getenv("VK_DRIVER_FILES") && fs::exists("/usr/share/vulkan/icd.d/radeon_icd.json")) {
+  if (!std::getenv("VK_DRIVER_FILES") && !std::getenv("VK_ICD_FILENAMES") &&
+      fs::exists("/usr/share/vulkan/icd.d/radeon_icd.json")) {
     setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/radeon_icd.json", 0);
     setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/radeon_icd.json", 0);
   }
@@ -520,13 +535,18 @@ int main(int argc, char **argv) {
   }
 
   // Verify GGUF model and Merkle index
-  std::unique_ptr<model::ReadOnlyGguf> gguf_owner;
-  std::unique_ptr<model::SparseMerkleIndex> merkle_owner;
+  bool kev_model = false;
+  std::shared_ptr<model::ReadOnlyGguf> gguf_owner;
+  std::shared_ptr<model::SparseMerkleIndex> merkle_owner;
   try {
-    gguf_owner = std::make_unique<model::ReadOnlyGguf>(model_path);
-    merkle_owner = std::make_unique<model::SparseMerkleIndex>(*gguf_owner, tree_path);
-    const auto anchor = official_tier_anchor(140115000ULL, 0);
-    gguf_owner->verify_sidecar(tree_path, meta_path, official_model, anchor.root, anchor.chunks);
+    gguf_owner = std::make_shared<model::ReadOnlyGguf>(model_path);
+    const auto h18_anchor = official_tier_anchor(h18_activation_daa, 0);
+    kev_model = gguf_owner->chunk_count() == h18_anchor.chunks;
+    const auto anchor = kev_model ? h18_anchor : official_tier_anchor(pom_v5_activation_daa, 0);
+    gguf_owner->verify_sidecar(tree_path, meta_path,
+                              kev_model ? ai::kev_4b_model_id : official_model,
+                              anchor.root, anchor.chunks);
+    merkle_owner = std::make_shared<model::SparseMerkleIndex>(*gguf_owner, tree_path);
   } catch (const std::exception &e) {
     startup.record("MODEL_VERIFIED", StartupResult::Blocked, std::string("Model verification failed: ") + e.what());
     return 78;
@@ -541,6 +561,28 @@ int main(int argc, char **argv) {
   try {
     device_binding = std::make_unique<platform::VulkanDeviceBinding>(vulkan_lib, device_id, developer_data_root());
     std::cout << "VULKAN_DEVICE_BOUND uuid=" << device_binding->uuid() << "\n" << std::flush;
+    if (kev_model) {
+      const auto *self_test = std::getenv("NEXUS_H18_KEV_SELF_TEST");
+      if (submit_enabled || ai_responses_enabled || !self_test || std::string_view(self_test) != "1")
+        throw std::runtime_error("Kev-4B Vulkan qualification requires NEXUS_H18_KEV_SELF_TEST=1 with submissions and AI responses disabled");
+      shared_runtime = std::make_unique<opoi::StockLlamaRuntime>(
+          vulkan_lib, model_path, opoi::StockLlamaModel::kev4b);
+      if (!shared_runtime->pom_ready() || !shared_runtime->pom_v5_ready() ||
+          !shared_runtime->supports_pad_release() ||
+          shared_runtime->pom_n_chunks() != gguf.chunk_count())
+        throw std::runtime_error("Kev-4B Vulkan runtime lacks the authenticated resident PoM v5 capability");
+      startup.record("CUDA_ENGINE_READY", StartupResult::Pass,
+                     "Authenticated Kev-4B model loaded on Vulkan with ABI16");
+      RustProofVerifier oracle(oracle_path);
+      const auto manifest = fs::path(NEXUS_SOURCE_ROOT) /
+          "ai-response-bridge/assets/trace-manifests/attn-h18-tier0.bin";
+      const auto positions = ai::check_h18_kev_capture(oracle, *shared_runtime, manifest);
+      startup.record("INFERENCE_SELF_TEST", StartupResult::Pass,
+                     "H18 Tier 0 decision and sequence capture completed");
+      std::cout << "H18_KEV_VULKAN_SELF_TEST=PASS positions=" << positions
+                << " sequence_roots=2304 submitted=false\n" << std::flush;
+      return 0;
+    }
     shared_runtime = std::make_unique<opoi::StockLlamaRuntime>(vulkan_lib, model_path);
     if (!shared_runtime->pom_ready()) {
       throw std::runtime_error("Resident Vulkan model failed pom_ready check");
@@ -697,7 +739,11 @@ int main(int argc, char **argv) {
       h15_audits->set_gpu_owner([&](const std::function<void()> &work) {
         gpu_ownership.run_opoi(
             [&] { shared_runtime->pom_release_pad(); },
-            [&] { work(); return true; },
+            [&] {
+              NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::AuditReplay);
+              work();
+              return true;
+            },
             [] {});
       });
     } catch (const std::exception &e) {
@@ -805,6 +851,8 @@ int main(int argc, char **argv) {
   std::unique_ptr<ai::PoolAiService> pool_ai;
   if (pool_mode && stratum_client && ai_responses_enabled) {
     try {
+      if (!shared_runtime->pom_v5_ready() || !shared_runtime->supports_pad_release())
+        throw std::runtime_error("the Vulkan runtime must support H16 and release its mining pad");
       if (shared_runtime->abi_version() != 9 || !shared_runtime->supports_length_aware_tracing())
         throw std::runtime_error("the Vulkan runtime does not export length-aware ABI9 tracing");
       // Offline pool captures make no node RPC, but the client requires a loopback node endpoint.
@@ -813,7 +861,11 @@ int main(int argc, char **argv) {
           developer_data_root() / "state" / "pool-ai" / device_binding->uuid() / "engine", escrow_secret, "grpc://127.0.0.1:22110",
           official_model, true);
       pool_h15->set_gpu_owner([&](const std::function<void()> &work) {
-        gpu_ownership.run_opoi([&] { shared_runtime->pom_release_pad(); }, [&] { work(); return true; }, [] {});
+        gpu_ownership.run_opoi([&] { shared_runtime->pom_release_pad(); }, [&] {
+          NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::AuditReplay);
+          work();
+          return true;
+        }, [] {});
       });
       Hash self_request{};
       self_request.fill(0x5a);
@@ -825,11 +877,12 @@ int main(int argc, char **argv) {
       const auto checked = pool_h15->verify_capture(2);
       if (!checked[0]) throw std::runtime_error("the traced self-test had no verified pieces");
       pool_ai = std::make_unique<ai::PoolAiService>(developer_data_root() / "state" / "pool-ai" / device_binding->uuid() / "records", official_model,
-          [&](std::string_view prompt, std::uint32_t tokens, const Hash &request) {
+          [&](std::string_view prompt, std::uint32_t tokens, const Hash &request, std::uint32_t prompt_len) {
             telemetry.set_state("PAUSED", "RUNNING", "POOL_AI_TRACE", submit_enabled ? "ARMED" : "DISABLED");
             return gpu_ownership.run_opoi([&] { shared_runtime->pom_release_pad(); }, [&] {
-              ai::PoolAiService::Capture result;
-              result.answer = pool_h15->infer(prompt, tokens, request);
+              NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
+            ai::PoolAiService::Capture result;
+              result.answer = pool_h15->infer(prompt, tokens, request, prompt_len);
               result.record = pool_h15->export_pool_capture();
               return result;
             }, [] {});
@@ -842,15 +895,9 @@ int main(int argc, char **argv) {
       std::cout << "POOL_AI_ROUTE=QUALIFIED native=true backend=vulkan verified_seeds=2 durable_capture_before_send=true\n"
                 << std::flush;
     } catch (const std::exception &e) {
-      if (is_polaris) {
-        std::cout << "POOL_AI_ROUTE=UNQUALIFIED detail=\"" << e.what() << "\" action=POM_ONLY\n" << std::flush;
-        pool_h15.reset();
-        pool_ai.reset();
-        ai_responses_enabled = false;
-      } else {
-        std::cerr << "POOL_AI_ROUTE=UNQUALIFIED detail=\"" << e.what() << "\"\n" << std::flush;
-        return 78;
-      }
+      startup.record("POOL_AI_ROUTE", StartupResult::Blocked,
+                     std::string("Vulkan traced inference qualification failed: ") + e.what());
+      return 78;
     }
   }
 
@@ -1016,12 +1063,14 @@ int main(int argc, char **argv) {
         sf.accepted_shares = st.accepted_shares;
         sf.rejected_shares = st.rejected_shares;
         sf.stale_shares = st.stale_shares;
+        sf.stale_share_replies = st.stale_share_replies;
         sf.duplicate_shares = st.duplicate_shares;
         sf.blocks_submitted = st.blocks_submitted;
         sf.pending_shares = st.pending_shares;
         sf.reconnect_count = st.reconnect_count;
         sf.challenges_passed = st.challenges_passed;
         sf.active_job_id = st.active_job_id;
+        sf.active_daa_score = st.active_daa_score;
         sf.window_seed_hex = st.window_seed_hex;
         sf.task_root_hex = st.task_root_hex;
         sf.last_error = st.last_error;
@@ -1053,7 +1102,6 @@ int main(int argc, char **argv) {
   telemetry.set_state("ACTIVE", "IDLE", "", submit_enabled ? "ARMED" : "DISABLED");
 
   // Main Mining & AI Preemption Loop
-  const auto tile_count = gguf.chunk_count() / 32;
   PreparedRpcTemplateCache rpc_cache;
   std::optional<TemplateJob> reusable_job;
   const PreparedRpcTemplateCache::Work *active_prepared_template = nullptr;
@@ -1145,6 +1193,7 @@ int main(int argc, char **argv) {
             return gpu_ownership.run_opoi(
                 [&] { shared_runtime->pom_release_pad(); },
                 [&] {
+                  NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
                   return shared_runtime->infer(opoi::official_qwen35_ai_prompt(prompt), max_tokens);
                 },
                 [&] { maybe_use_task_context(*shared_runtime); });
@@ -1154,7 +1203,10 @@ int main(int argc, char **argv) {
               telemetry.set_state("PAUSED", "RUNNING", "H15_TRACE", submit_enabled ? "ARMED" : "DISABLED");
               return gpu_ownership.run_opoi(
                   [&] { shared_runtime->pom_release_pad(); },
-                  [&] { return h15_audits->infer(prompt, tokens, hash); },
+                  [&] {
+                    NativePomTelemetry::ScopedAiActivity activity(telemetry, NativePomTelemetry::AiActivity::Inference);
+                    return h15_audits->infer(prompt, tokens, hash);
+                  },
                   [&] { maybe_use_task_context(*shared_runtime); });
             };
             effects.recover_traced = [&](const Hash &request) { return h15_audits->response_for_request(request); };
@@ -1244,10 +1296,15 @@ int main(int argc, char **argv) {
       if (pool_ai) {
         if (auto message = stratum_client->take_pool_ai()) {
           try {
-            auto result = pool_ai->handle(message->scope, pool_worker, message->wire);
-            const bool sent = stratum_client->submit_pool_ai_result(message->scope, result);
+            auto result = pool_ai->handle(message->scope, pool_worker, message->wire, message->job_daa,
+                [&] { return stratum_client->pool_ai_replay_yield_requested(); });
+            stratum_client->finish_pool_ai_replay(*message, false);
+            const bool sent = stratum_client->submit_pool_ai_result(message->scope, result, message->job_daa, message->connection_epoch);
             std::cout << "POOL_AI_RESULT sent=" << (sent ? "true" : "false") << " scope_bound=true\n" << std::flush;
+          } catch (const ai::OpeningReplayYielded &) {
+            stratum_client->finish_pool_ai_replay(*message, true);
           } catch (const std::exception &e) {
+            stratum_client->finish_pool_ai_replay(*message, false);
             const bool declined = stratum_client->decline_pool_ai(*message);
             std::cout << "POOL_AI_REQUEST_FAILED scope_bound=true empty_response_sent=false declined="
                       << (declined ? "true" : "false") << " detail=\"" << e.what() << "\"\n" << std::flush;
@@ -1317,6 +1374,11 @@ int main(int argc, char **argv) {
       if (!stratum_client->is_job_current(pool_job.generation, pool_job.job_id)) continue;
 
       const auto &header = pool_job.header;
+      const auto anchor = official_tier_anchor(header.daa_score, header.pom_tier);
+      if (anchor.root != official_root || anchor.chunks != gguf.chunk_count()) {
+        std::cerr << "AMD_TEMPLATE_VALIDATION_ERROR: Stratum job selects a different installed model\n";
+        continue;
+      }
       const auto &pph = pool_job.pre_pow;
       const auto &eff_target = pool_job.effective_target;
 
@@ -1335,8 +1397,11 @@ int main(int argc, char **argv) {
       const std::uint32_t h10 = (header.daa_score >= h10_activation_daa) ? 1u : 0u;
       const bool v5 = (header.daa_score >= consensus::pom_v5_activation_daa);
       if(v5 && !shared_runtime->pom_v5_ready()) throw std::runtime_error("Vulkan PoM v5 export unavailable");
-      const auto pad = v5 ? official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score)
-                          : consensus::V5PadSpec{};
+      const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
+        official_model, official_root, gguf.chunk_count(), header.pom_tier,
+        v5 ? official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score) : V5PadSpec{},
+        header.daa_score, pool_job.generation, gguf_owner, merkle_owner});
+      const auto &pad = walk_model->pad;
       const auto pad_words = v5 ? v5_pad_seed_words(pad.seed) : std::array<std::uint64_t, 4>{};
       const std::uint32_t preferred_v5 = shared_runtime->pom_v5_batch();
       const std::uint32_t requested_batch = (v5 && shared_runtime->pom_v5_ready())
@@ -1387,25 +1452,26 @@ int main(int argc, char **argv) {
         telemetry.target_satisfied();
         try {
           const auto seed = block_seed(pph, header.timestamp, winning_nonce, header.daa_score);
+          const auto tile_count = walk_model->chunk_count / 32;
           auto walk = walk_v5_from_model(seed, tile_count, pad, [&](std::uint64_t tile) {
             std::array<std::uint8_t, tile_bytes> bytes;
-            gguf.read_tile_into(tile, bytes);
+            walk_model->weights->read_tile_into(tile, bytes);
             return bytes;
           });
           const auto proof = prove_v5_from_walk_parallel(walk, header.pom_tier, tile_count,
               [&](std::uint64_t tile) {
                 std::array<std::uint8_t, tile_bytes> bytes;
-                gguf.read_tile_into(tile, bytes);
+                walk_model->weights->read_tile_into(tile, bytes);
                 return bytes;
               },
-              [&](std::uint64_t tile) { return merkle.tile_path(tile); },
+              [&](std::uint64_t tile) { return walk_model->tree->tile_path(tile); },
               proof_threads);
           const auto final = final_state(walk);
           const auto pow = pom_pow_value_h3(final, pph);
           if (little_endian_leq(pow, eff_target)) {
             const auto wire = borsh_v5_container(proof, final, pow);
-            const ProofArtifactContext context{seed,gguf.chunk_count(),header.timestamp,winning_nonce,
-                header.daa_score,pool_job.generation,final,header.pom_tier,official_root,
+            const ProofArtifactContext context{seed,walk_model->chunk_count,header.timestamp,winning_nonce,
+                header.daa_score,pool_job.generation,final,walk_model->tier,walk_model->merkle_root,
                 eff_target,pph,{},pow};
             const auto artifacts=encode_proof_artifacts(context,walk,wire.size());
             proof_verifier.verify(artifacts.context_prefix,artifacts.trace,wire);
@@ -1439,6 +1505,7 @@ int main(int argc, char **argv) {
               share.task_root = pool_job.task_root;
               share.has_task_root = pool_job.has_task_root;
               share.pom_proof_borsh = wire;
+              share.walk_model = walk_model;
               telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
               const auto sub_id = stratum_client->submit_share(share);
               telemetry.set_state("ACTIVE", "IDLE", "", sub_id ? "SUBMIT_SENT" : "STALE");
@@ -1480,6 +1547,10 @@ int main(int argc, char **argv) {
           throw std::runtime_error("queued job payout/escrow request binding changed");
         }
         active_prepared_template = &rpc_cache.get(job.fields.response_wire);
+        const auto &header = active_prepared_template->header;
+        const auto anchor = official_tier_anchor(header.daa_score, header.pom_tier);
+        if (anchor.root != official_root || anchor.chunks != gguf.chunk_count())
+          throw std::runtime_error("live job selects a different installed model");
         active_block = &rpc_cache.cached_block();
       }
     } catch (const std::exception &e) {
@@ -1519,8 +1590,11 @@ int main(int argc, char **argv) {
     // 4. Dispatch PoM batch on resident Vulkan engine
     const bool v5 = (header.daa_score >= consensus::pom_v5_activation_daa);
     if(v5 && !shared_runtime->pom_v5_ready()) throw std::runtime_error("Vulkan PoM v5 export unavailable");
-    const auto pad = v5 ? official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score)
-                        : consensus::V5PadSpec{};
+    const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
+        official_model, official_root, gguf.chunk_count(), header.pom_tier,
+        v5 ? official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score) : V5PadSpec{},
+        header.daa_score, job.generation, gguf_owner, merkle_owner});
+    const auto &pad = walk_model->pad;
     const auto pad_words = v5 ? v5_pad_seed_words(pad.seed) : std::array<std::uint64_t, 4>{};
     const std::uint32_t preferred_v5 = shared_runtime->pom_v5_batch();
     const std::uint32_t requested_batch = (v5 && shared_runtime->pom_v5_ready())
@@ -1581,20 +1655,20 @@ int main(int argc, char **argv) {
 
       try {
         const auto seed = block_seed(pph, header.timestamp, winning_nonce, header.daa_score);
-        const auto pad = official_v5_pad(header.pom_tier, official_model, official_root, header.daa_score);
+        const auto tile_count = walk_model->chunk_count / 32;
 
         std::unordered_map<std::uint64_t, std::array<std::uint8_t, tile_bytes>> tile_cache;
         tile_cache.reserve(512);
 
         auto walk = walk_v5_from_model(seed, tile_count, pad, [&](std::uint64_t tile) {
           std::array<std::uint8_t, tile_bytes> bytes;
-          gguf.read_tile_into(tile, bytes);
+          walk_model->weights->read_tile_into(tile, bytes);
           tile_cache.emplace(tile, bytes);
           return bytes;
         });
 
         for (const auto off : walk.offsets) {
-          if (off < tile_count) merkle.prefetch_tile_path(off);
+          if (off < tile_count) walk_model->tree->prefetch_tile_path(off);
         }
 
         const auto proof = prove_v5_from_walk_parallel(walk, header.pom_tier, tile_count,
@@ -1602,10 +1676,10 @@ int main(int argc, char **argv) {
               const auto it = tile_cache.find(tile);
               if (it != tile_cache.end()) return it->second;
               std::array<std::uint8_t, tile_bytes> bytes;
-              gguf.read_tile_into(tile, bytes);
+              walk_model->weights->read_tile_into(tile, bytes);
               return bytes;
             },
-            [&](std::uint64_t tile) { return merkle.tile_path(tile); },
+            [&](std::uint64_t tile) { return walk_model->tree->tile_path(tile); },
             proof_threads);
 
         const auto final = final_state(walk);
@@ -1614,8 +1688,8 @@ int main(int argc, char **argv) {
         if (little_endian_leq(pow, target.little_endian)) {
           const auto wire = borsh_v5_container(proof, final, pow);
           const auto response_digest = blake3_digest(job.fields.response_wire.data(), job.fields.response_wire.size());
-          const ProofArtifactContext context{seed,gguf.chunk_count(),header.timestamp,winning_nonce,
-              header.daa_score,job.generation,final,header.pom_tier,official_root,
+          const ProofArtifactContext context{seed,walk_model->chunk_count,header.timestamp,winning_nonce,
+              header.daa_score,job.generation,final,walk_model->tier,walk_model->merkle_root,
               target.little_endian,pph,response_digest,pow};
           const auto artifacts=encode_proof_artifacts(context,walk,wire.size());
           proof_verifier.verify(artifacts.context_prefix,artifacts.trace,wire);
@@ -1632,14 +1706,15 @@ int main(int argc, char **argv) {
               verified.generation_matches = verified.miner_configured = true;
 
           const std::string proof_bytes(reinterpret_cast<const char*>(wire.data()), wire.size());
-          network::PomWinner pom_winner{std::move(verified), header.daa_score, final, header.pom_tier, proof_bytes};
+          network::PomWinner pom_winner{std::move(verified), header.daa_score, final, header.pom_tier, proof_bytes, walk_model};
 
-          if (submit_enabled && submit_client) {
+          if (submit_enabled && submit_client && job.lease.valid() &&
+              job_queue.wait_refresh_resolved(job.generation)) {
             telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
             auto submit_res = network::submit_pom_winner(
                 *submit_client, block, pom_winner,
                 job.fields.pay_address, job.fields.extra_data,
-                true, std::chrono::seconds(5));
+                true, std::chrono::seconds(5), [&] { return !job.lease.valid(); });
             telemetry.set_state("ACTIVE", "IDLE", "", network::submission_state_name(submit_res.state));
             std::osyncstream(std::cout) << "LIVE_H15_SUBMIT_RESULT source=AMD_VULKAN state="
                                         << network::submission_state_name(submit_res.state)

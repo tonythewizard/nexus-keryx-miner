@@ -275,7 +275,7 @@ mod tests {
   assert_eq!(verify_opening_for_request(&legacy,&[9;32],&pk,&model.tier(),&ctx,&seed,&prefix,&request),Err(Failure::Binding));
   assert!(!crate::trace_producer::prefix_active(crate::protocol_rules::MAINNET_H15-1));
   assert!(crate::trace_producer::prefix_active(crate::protocol_rules::MAINNET_H15));
-  assert_eq!(TESTNET_TRACE_PREFIX_ACTIVATION,3_500);
+  assert_eq!(TESTNET_TRACE_PREFIX_ACTIVATION,1);
  }
  #[test]
  fn stage2_signed_opening_checks_chain_prefix_residuals_and_rejects_downgrade() {

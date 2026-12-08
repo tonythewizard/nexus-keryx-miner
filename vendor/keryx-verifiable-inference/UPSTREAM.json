@@ -27,12 +27,18 @@
     "verifiable-inference/src/testkit.rs": "0d8cc8cb3e9db3a951cc613655994d425168078563f24e444de7ecb034d2e60b",
     "verifiable-inference/src/verify.rs": "26ad3a9277d8ae60c027863259518fb0641158003faaabd41dae2083b54aab5a"
   },
-  "local_patches": {},
+  "local_patches": {
+    "verifiable-inference/src/opening.rs": {
+      "source_node_commit": "feeeaad8313c4947d9e8b72f1b1dd3414532af57",
+      "sha256": "33fddd690752374e62a67ed33706972a28b0c21a4df32dcb880f63d9d64c38d2",
+      "description": "Compressed attention wire codec and dense/compressed phase metadata dispatch."
+    }
+  },
   "node_commit": "b13faafee0a56ca9d77545a18469abd599a5db2d",
   "node_comparison": {
     "reference": "b13faafee0a56ca9d77545a18469abd599a5db2d",
-    "matching_source_files": 22,
+    "matching_source_files": 21,
     "miner_ahead_files": [],
-    "note": "All 22 vendored Rust source files match node Git blobs; testkit visibility is now upstream. Cargo package metadata retains its standalone miner adaptation. Source equality does not certify H15 live acceptance."
+    "note": "The unpatched upstream baseline matched all 22 Rust source files of this node. The local opening.rs overlay is recorded separately."
   }
 }

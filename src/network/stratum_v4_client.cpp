@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <google/protobuf/struct.pb.h>
 #include <google/protobuf/util/json_util.h>
 #include <curl/curl.h>
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <syncstream>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -595,6 +597,26 @@ struct StratumV4Client::SocketHandle {
   SSL_CTX *ssl_ctx{nullptr};
   SSL *ssl{nullptr};
   std::string rx_buffer;
+  // Complete buffered lines share the read that delivered their final byte.
+  std::chrono::steady_clock::time_point rx_read_at{};
+
+  // Bytes before this offset have already been checked for a line ending.
+  std::size_t scan_from{};
+  std::optional<double> kernel_to_read_ms;
+
+  bool take_line(std::string &out, std::chrono::steady_clock::time_point &read_at) {
+    const auto end = rx_buffer.find('\n', scan_from);
+    if (end == std::string::npos) {
+      scan_from = rx_buffer.size();
+      return false;
+    }
+    const auto length = end && rx_buffer[end - 1] == '\r' ? end - 1 : end;
+    out.assign(rx_buffer, 0, length);
+    rx_buffer.erase(0, end + 1);
+    scan_from = 0;
+    read_at = rx_read_at;
+    return true;
+  }
 
   ~SocketHandle() { close(); }
 
@@ -620,10 +642,18 @@ StratumV4Client::StratumV4Client(StratumClientConfig config)
 #ifdef _WIN32
   ensure_winsock_initialized();
 #endif
+  if (const auto *raw = std::getenv("KERYX_AI_BUSY_WAIT_MS")) {
+    const std::string_view value(raw);
+    int milliseconds = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), milliseconds);
+    if (error == std::errc{} && end == value.data() + value.size() &&
+        milliseconds >= 1 && milliseconds <= 30000)
+      pool_ai_busy_wait_ = std::chrono::milliseconds(milliseconds);
+  }
   if(!config_.submission_journal.empty())submission_ledger_=std::make_unique<network::SubmissionLedger>(config_.submission_journal);
   config_.pool_telemetry.interval_seconds=std::clamp(config_.pool_telemetry.interval_seconds,30U,3600U);
   need(!config_.pool_telemetry.trace_ready, "Pool trace dispatcher has not been qualified");
-  hello_json_=pool_hello_json(config_.pool_telemetry);
+  (void)pool_hello_json(config_.pool_telemetry);
   pool_telemetry_state_=config_.pool_telemetry.enabled?"WAIT_AUTH":"DISABLED";
   endpoints_.push_back(endpoint_);
   for (const auto &backup_url : config_.backup_urls) {
@@ -711,6 +741,8 @@ void StratumV4Client::stop() {
 
 void StratumV4Client::close_socket_locked() {
   pool_ai_queue_.clear();pool_ai_pending_.clear();
+  pool_ai_replay_ = {};
+  ++pool_ai_connection_epoch_;
   subscribed_=false;authorized_=false;
   if (socket_) {
     socket_ = std::make_shared<SocketHandle>();
@@ -725,23 +757,22 @@ void StratumV4Client::record_error_locked(std::string message) {
             << std::flush;
 }
 
-bool StratumV4Client::send_line_locked(const std::string &line) {
+bool StratumV4Client::send_line_locked(std::string line) {
   TlsSignalGuard signals;
-  std::string framed = line;
-  if (framed.empty() || framed.back() != '\n') {
-    framed.push_back('\n');
-  }
   if (loopback_test_mode_) {
-    outbound_wire_log_.push_back(line);
+    outbound_wire_log_.push_back(std::move(line));
     return true;
+  }
+  if (line.empty() || line.back() != '\n') {
+    line.push_back('\n');
   }
   if (!socket_ || !is_socket_valid(socket_->fd)) {
     return false;
   }
   std::lock_guard io_lock(socket_->io_mutex);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(config_.io_timeout_ms);
-  const char *ptr = framed.data();
-  std::size_t remaining = framed.size();
+  const char *ptr = line.data();
+  std::size_t remaining = line.size();
   while (remaining > 0) {
     ssize_t written = 0;
     if (socket_->ssl) {
@@ -828,17 +859,30 @@ void StratumV4Client::update_pool_work(std::uint64_t completed,std::chrono::stea
   if(!pool_rate_base_)pool_rate_base_=pool_work_;
 }
 
+bool StratumV4Client::trace_ready_for_job_locked() const noexcept {
+  // The qualified native dispatcher serves the pre-H18 trace format.
+  return config_.pool_telemetry.trace_ready && active_job_ &&
+         active_job_->header.pom_tier == config_.pool_telemetry.tier &&
+         active_job_->daa_score >= consensus::pom_v5_activation_daa &&
+         !consensus::h18_active(active_job_->daa_score);
+}
+
 void StratumV4Client::poll_pool_extensions(std::chrono::steady_clock::time_point now) {
   std::unique_lock lock(mutex_,std::try_to_lock);
   if(!lock.owns_lock()||!subscribed_||!authorized_)return;
+  expire_waiting_pool_ai_locked(now);
   if(std::any_of(pending_shares_.begin(),pending_shares_.end(),[&](const auto &p){
       return now>=p.second.sent_at&&now-p.second.sent_at<std::chrono::milliseconds(100);}))return;
+  const bool trace_ready = trace_ready_for_job_locked();
   if(now>=next_declare_) {
     std::string models;
     const bool declare_unconditional = endpoint_.host == "nodvexa.eu" ||
         endpoint_.host == "s1.keryxpool.com" || endpoint_.host == "keryxpool.com" ||
         endpoint_.host == "communistpool.com" || endpoint_.host == "www.communistpool.com";
-    if(pool_mining_available_&&(declare_unconditional||config_.pool_telemetry.trace_ready)&&!config_.declared_model_id_hex.empty())
+    if (pool_mining_available_ && active_job_ &&
+        !consensus::h18_active(active_job_->daa_score) &&
+        active_job_->header.pom_tier == config_.pool_telemetry.tier &&
+        (declare_unconditional || trace_ready) && !config_.declared_model_id_hex.empty())
       models='"'+json_escape(config_.declared_model_id_hex)+'"';
     const auto written=send_metadata_locked("{\"method\":\"mining.declare_capabilities\",\"params\":["+models+"]}");
     if(written==MetadataWrite::Broken){close_socket_locked();state_=ConnectionState::Reconnecting;return;}
@@ -850,7 +894,9 @@ void StratumV4Client::poll_pool_extensions(std::chrono::steady_clock::time_point
   }
   if(now<next_metadata_||metadata_pending_.size()>=64)return;
   std::string payload;std::string_view method;
-  if(!hello_sent_){payload=hello_json_;method="mining.hello";}
+  auto advertised = config_.pool_telemetry;
+  advertised.trace_ready = trace_ready;
+  if (!hello_sent_) { payload = pool_hello_json(advertised); method = "mining.hello"; }
   else {
     std::optional<std::uint64_t> rate;
     if(pool_work_&&pool_rate_base_&&pool_work_->at<=now&&now-pool_work_->at<=std::chrono::seconds(5)&&
@@ -862,7 +908,6 @@ void StratumV4Client::poll_pool_extensions(std::chrono::steady_clock::time_point
         rate=static_cast<std::uint64_t>(rounded);
     }
     const auto uptime=now>metadata_started_?std::chrono::duration_cast<std::chrono::seconds>(now-metadata_started_).count():0;
-    auto advertised=config_.pool_telemetry;
     if(!pool_mining_available_)advertised.model_id.clear();
     payload=pool_metrics_json(advertised,uptime,rate,accepted_shares_,
         rejected_shares_,stale_shares_,ai_inference_busy_.load(std::memory_order_acquire));
@@ -879,7 +924,7 @@ void StratumV4Client::poll_pool_extensions(std::chrono::steady_clock::time_point
   next_metadata_=now+std::chrono::seconds(config_.pool_telemetry.interval_seconds);
   pool_rate_base_=pool_work_;
   std::cout<<"{\"event\":\"POOL_METADATA_SENT\",\"method\":\""<<method<<"\",\"rpc_id\":"<<id
-           <<",\"trace\":"<<(config_.pool_telemetry.trace_ready?1:0)<<"}\n"<<std::flush;
+           <<",\"trace\":"<<(trace_ready?1:0)<<"}\n"<<std::flush;
 }
 
 void StratumV4Client::set_pool_mining_available(bool available) {
@@ -890,25 +935,68 @@ void StratumV4Client::set_pool_mining_available(bool available) {
 void StratumV4Client::qualify_pool_ai() {
   std::lock_guard lock(mutex_);
   need(!config_.declared_model_id_hex.empty()&&config_.declared_model_id_hex==config_.pool_telemetry.model_id,"Pool AI loaded/declaration model mismatch");
-  config_.pool_telemetry.trace_ready=true;hello_json_=pool_hello_json(config_.pool_telemetry);
+  config_.pool_telemetry.trace_ready=true;
   hello_sent_=false;next_metadata_={};next_declare_={};
 }
 std::optional<PoolAiMessage> StratumV4Client::take_pool_ai() {
   std::lock_guard lock(mutex_);
   if(!authorized_||!subscribed_)return {};
+  expire_waiting_pool_ai_locked(std::chrono::steady_clock::now());
+  if (ai_inference_busy_.load(std::memory_order_acquire)) return {};
   while(!pool_ai_queue_.empty()){
-    auto message=std::move(pool_ai_queue_.front());pool_ai_queue_.pop_front();
-    if(message.scope==endpoint_.raw_url&&std::chrono::steady_clock::now()-message.received_at<std::chrono::seconds(120))return message;
+    const auto next = active_job_ ? pool_ai_queue_.begin() :
+        std::find_if(pool_ai_queue_.begin(), pool_ai_queue_.end(), [](const auto &message) {
+          return message.method == "mining.ai_opening";
+        });
+    if (next == pool_ai_queue_.end()) return {};
+    auto message = std::move(*next);
+    pool_ai_queue_.erase(next);
+    if (message.method == "mining.ai_request" &&
+        (!trace_ready_for_job_locked() || !pool_mining_available_)) {
+      decline_pool_ai_locked(message);
+      continue;
+    }
+    if (active_job_) message.job_daa = active_job_->daa_score;
+    if (message.scope != endpoint_.raw_url ||
+        std::chrono::steady_clock::now() - message.received_at >= std::chrono::seconds(120))
+      continue;
+    if (message.method == "mining.ai_opening")
+      pool_ai_replay_ = {config_.declared_model_id_hex, message.yield_count, false};
+    return message;
   }
   return {};
 }
-bool StratumV4Client::submit_pool_ai_result(std::string_view scope,std::string_view result) {
+bool StratumV4Client::pool_ai_replay_yield_requested() const {
+  std::lock_guard lock(mutex_);
+  return pool_ai_replay_.yield_requested;
+}
+
+void StratumV4Client::finish_pool_ai_replay(const PoolAiMessage &message, bool yielded) {
+  std::lock_guard lock(mutex_);
+  if (message.method != "mining.ai_opening" ||
+      message.connection_epoch != pool_ai_connection_epoch_) return;
+  if (yielded && pool_ai_replay_.yield_requested && authorized_ && subscribed_) {
+    auto retry = message;
+    ++retry.yield_count;
+    pool_ai_queue_.push_back(std::move(retry));
+  }
+  pool_ai_replay_ = {};
+}
+
+bool StratumV4Client::submit_pool_ai_result(std::string_view scope, std::string_view result,
+                                           std::optional<std::uint64_t> request_job_daa,
+                                           std::optional<std::uint64_t> connection_epoch) {
   google::protobuf::Struct object;
   need(result.size()<=2U<<20&&google::protobuf::util::JsonStringToMessage(std::string(result),&object).ok(),"Pool AI result frame invalid");
   const auto &fields=object.fields();auto m=fields.find("method");
   need(m!=fields.end()&&(m->second.string_value()=="mining.ai_response"||m->second.string_value()=="mining.ai_opening_result"),"Pool AI result method invalid");
   std::lock_guard lock(mutex_);
-  if(scope!=endpoint_.raw_url||!authorized_||!subscribed_)return false;
+  if(scope!=endpoint_.raw_url||!authorized_||!subscribed_||
+     (connection_epoch && *connection_epoch != pool_ai_connection_epoch_)) return false;
+  if (m->second.string_value() == "mining.ai_response" && request_job_daa &&
+      (!trace_ready_for_job_locked() ||
+       consensus::h18_active(*request_job_daa) != consensus::h18_active(active_job_->daa_score)))
+    return false;
   const auto now=std::chrono::steady_clock::now();
   for(auto it=pool_ai_pending_.begin();it!=pool_ai_pending_.end();)if(now-it->second>std::chrono::minutes(10))it=pool_ai_pending_.erase(it);else ++it;
   if(pool_ai_pending_.size()>=64)return false;
@@ -923,7 +1011,23 @@ bool StratumV4Client::submit_pool_ai_result(std::string_view scope,std::string_v
 
 bool StratumV4Client::decline_pool_ai(const PoolAiMessage &message) {
   std::lock_guard lock(mutex_);
-  if(message.method!="mining.ai_request"||!message.request_id||message.scope!=endpoint_.raw_url||!authorized_||!subscribed_)return false;
+  return decline_pool_ai_locked(message);
+}
+
+void StratumV4Client::expire_waiting_pool_ai_locked(std::chrono::steady_clock::time_point now) {
+  for (auto message = pool_ai_queue_.begin(); message != pool_ai_queue_.end();) {
+    if (message->busy_deadline && now >= *message->busy_deadline) {
+      decline_pool_ai_locked(*message);
+      message = pool_ai_queue_.erase(message);
+    } else {
+      ++message;
+    }
+  }
+}
+
+bool StratumV4Client::decline_pool_ai_locked(const PoolAiMessage &message) {
+  if(message.method!="mining.ai_request"||!message.request_id||message.scope!=endpoint_.raw_url||!authorized_||!subscribed_||
+     message.connection_epoch!=pool_ai_connection_epoch_)return false;
   return send_line_locked("{\"id\":"+std::to_string(*message.request_id)+
       ",\"result\":null,\"error\":[46,\"busy: Nexus did not serve this request\",null]}");
 }
@@ -1027,6 +1131,9 @@ bool StratumV4Client::connect_and_handshake_once() {
     }
 
     int one = 1;
+#if defined(__linux__) && defined(SO_TIMESTAMPNS)
+    if (!use_tls) ::setsockopt(connected_fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one));
+#endif
 #ifdef _WIN32
     ::setsockopt(connected_fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
     ::setsockopt(connected_fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&one, sizeof(one));
@@ -1127,6 +1234,7 @@ bool StratumV4Client::connect_and_handshake_once() {
     socket_->ssl_ctx = ssl_ctx;
     socket_->ssl = ssl;
     socket_->rx_buffer.clear();
+    socket_->scan_from = 0;
     state_ = ConnectionState::Connected;
   }
 
@@ -1152,9 +1260,9 @@ bool StratumV4Client::connect_and_handshake_once() {
       endpoint_.host == "communistpool.com" ||
       endpoint_.host == "www.communistpool.com";
   if (suprnova && config_.h16_protocol_compatible && subscribe_agent == nexus_pool_agent)
-    subscribe_agent = "keryx-miner/0.6.1-compatible (Nexus/0.0.5-dev; native-H16)";
+    subscribe_agent = "keryx-miner/0.6.4-compatible (Nexus/0.0.5-dev; native-H18)";
   else if (keryxpool && subscribe_agent == nexus_pool_agent)
-    subscribe_agent = "keryx-miner/0.6.1";
+    subscribe_agent = "keryx-miner/0.6.4";
   const std::string sub_msg =
       "{\"id\":" + std::to_string(subscribe_rpc_id_) +
       ",\"method\":\"mining.subscribe\",\"params\":[\"" +
@@ -1191,23 +1299,17 @@ bool StratumV4Client::connect_and_handshake_once() {
   return true;
 }
 
-bool StratumV4Client::read_line_once(std::string &out_line) {
+bool StratumV4Client::read_line_once(
+    std::string &out_line, std::chrono::steady_clock::time_point &read_at) {
   TlsSignalGuard signals;
   {
     std::lock_guard lock(mutex_);
     if (!socket_ || !is_socket_valid(socket_->fd))
       return false;
-    const auto nl = socket_->rx_buffer.find('\n');
-    if (nl != std::string::npos) {
-      out_line = socket_->rx_buffer.substr(0, nl);
-      if (!out_line.empty() && out_line.back() == '\r') {
-        out_line.pop_back();
-      }
-      socket_->rx_buffer.erase(0, nl + 1);
-      return true;
-    }
+    if (socket_->take_line(out_line, read_at)) return true;
   }
 
+  std::optional<double> kernel_to_read_ms;
   std::array<char, 8192> chunk{};
   ssize_t n = 0;
   socket_t fd =
@@ -1278,7 +1380,31 @@ bool StratumV4Client::read_line_once(std::string &out_line) {
       }
     }
 #else
+#if defined(__linux__) && defined(SO_TIMESTAMPNS)
+    iovec data{chunk.data(), chunk.size()};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(timespec))]{};
+    msghdr msg{};
+    msg.msg_iov = &data;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    n = ::recvmsg(fd, &msg, 0);
+    if (n > 0 && !(msg.msg_flags & MSG_CTRUNC)) {
+      const auto received = std::chrono::system_clock::now().time_since_epoch();
+      for (auto *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_TIMESTAMPNS ||
+            c->cmsg_len < CMSG_LEN(sizeof(timespec))) continue;
+        timespec stamp{};
+        std::memcpy(&stamp, CMSG_DATA(c), sizeof(stamp));
+        const auto age = received - std::chrono::seconds(stamp.tv_sec) -
+                         std::chrono::nanoseconds(stamp.tv_nsec);
+        if (age >= decltype(age)::zero())
+          kernel_to_read_ms = std::chrono::duration<double, std::milli>(age).count();
+      }
+    }
+#else
     n = ::recv(fd, chunk.data(), chunk.size(), 0);
+#endif
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
       out_line.clear();
       return true;
@@ -1289,6 +1415,7 @@ bool StratumV4Client::read_line_once(std::string &out_line) {
     }
   }
 
+  const auto chunk_read_at = std::chrono::steady_clock::now();
   if(io_lock.owns_lock()) io_lock.unlock();
   std::lock_guard lock(mutex_);
   if (socket_ != connection || !is_socket_valid(socket_->fd)) return false;
@@ -1297,17 +1424,10 @@ bool StratumV4Client::read_line_once(std::string &out_line) {
     record_error_locked("Oversized Stratum line received from pool");
     return false;
   }
+  socket_->kernel_to_read_ms = kernel_to_read_ms;
+  socket_->rx_read_at = chunk_read_at;
   socket_->rx_buffer.append(chunk.data(), static_cast<std::size_t>(n));
-  const auto nl = socket_->rx_buffer.find('\n');
-  if (nl != std::string::npos) {
-    out_line = socket_->rx_buffer.substr(0, nl);
-    if (!out_line.empty() && out_line.back() == '\r') {
-      out_line.pop_back();
-    }
-    socket_->rx_buffer.erase(0, nl + 1);
-  } else {
-    out_line.clear();
-  }
+  if (!socket_->take_line(out_line, read_at)) out_line.clear();
   return true;
 }
 
@@ -1385,7 +1505,8 @@ void StratumV4Client::io_loop() {
         break;
       }
       std::string line;
-      if (!read_line_once(line)) {
+      std::chrono::steady_clock::time_point read_at;
+      if (!read_line_once(line, read_at)) {
         std::lock_guard lock(mutex_);
         close_socket_locked();
         active_job_.reset();
@@ -1398,7 +1519,7 @@ void StratumV4Client::io_loop() {
       }
       if (!line.empty()) {
         try {
-          process_inbound_line(line);
+          process_inbound_line(line, read_at);
         } catch (const std::exception &ex) {
           std::lock_guard lock(mutex_);
           record_error_locked(std::string("Stratum message error: ") +
@@ -1410,7 +1531,8 @@ void StratumV4Client::io_loop() {
   }
 }
 
-bool StratumV4Client::process_inbound_line(std::string_view line) {
+bool StratumV4Client::process_inbound_line(
+    std::string_view line, std::chrono::steady_clock::time_point read_at) {
   while (!line.empty() &&
          std::isspace(static_cast<unsigned char>(line.front()))) {
     line.remove_prefix(1);
@@ -1672,9 +1794,20 @@ bool StratumV4Client::process_inbound_line(std::string_view line) {
         job.effective_target = job.share_target;
       }
 
+      if (!model_era_.admit(job.daa_score)) return true;
+
       job.generation =
           job_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      const bool previous_trace_ready = trace_ready_for_job_locked();
+      const bool job_changed_model = !active_job_ ||
+          active_job_->header.pom_tier != job.header.pom_tier ||
+          consensus::h18_active(active_job_->daa_score) != consensus::h18_active(job.daa_score);
       active_job_ = job;
+      if (job_changed_model || previous_trace_ready != trace_ready_for_job_locked()) {
+        hello_sent_ = false;
+        next_declare_ = {};
+        next_metadata_ = {};
+      }
       ++jobs_received_;
       // A notify can arrive before or after a rejected authorize response.
       // Receiving work never grants permission to mine or clears a rejection.
@@ -1703,19 +1836,39 @@ bool StratumV4Client::process_inbound_line(std::string_view line) {
 
     if (method == "mining.ai_request" || method == "mining.ai_opening" ||
         method == "mining.ai_draw") {
-      std::cout << "{\"event\":\"STRATUM_AI_INBOUND\",\"method\":\"" << method
-                << "\",\"trace_ready\":" << (config_.pool_telemetry.trace_ready ? "true" : "false")
-                << ",\"authorized\":" << (authorized_ ? "true" : "false")
-                << ",\"queue_len\":" << pool_ai_queue_.size()
-                << ",\"exact_json\":\"" << json_escape(exact_json) << "\"}\n" << std::flush;
       {
         std::lock_guard lock(mutex_);
+        std::cout << "{\"event\":\"STRATUM_AI_INBOUND\",\"method\":\"" << method
+                  << "\",\"trace_ready\":" << (trace_ready_for_job_locked() ? "true" : "false")
+                  << ",\"authorized\":" << (authorized_ ? "true" : "false")
+                  << ",\"queue_len\":" << pool_ai_queue_.size() << "}\n" << std::flush;
         if(config_.pool_telemetry.trace_ready&&authorized_&&subscribed_&&
-            method!="mining.ai_draw"&&(method=="mining.ai_opening"||pool_mining_available_)&&pool_ai_queue_.size()<8&&
-            (method=="mining.ai_opening"||!ai_inference_busy_.load(std::memory_order_acquire))) {
+            method!="mining.ai_draw"&&(method=="mining.ai_opening"||(pool_mining_available_&&(!active_job_||trace_ready_for_job_locked())))&&pool_ai_queue_.size()<8) {
           std::optional<std::uint64_t> request_id;
           if(const auto id_it=fields.find("id");id_it!=fields.end())request_id=value_to_u64(id_it->second);
-          pool_ai_queue_.push_back({endpoint_.raw_url,exact_json,std::chrono::steady_clock::now(),method,request_id});
+          const auto now = std::chrono::steady_clock::now();
+          PoolAiMessage message{endpoint_.raw_url, exact_json, now, method, request_id, {}};
+          message.connection_epoch = pool_ai_connection_epoch_;
+          bool preempt = false;
+          if (method == "mining.ai_request") {
+            auto wait = pool_ai_busy_wait_;
+            const auto params = fields.find("params");
+            if (active_job_ && params != fields.end() &&
+                params->second.kind_case() == google::protobuf::Value::kListValue &&
+                params->second.list_value().values_size() >= 5 &&
+                params->second.list_value().values_size() <= 8) {
+              auto model = params->second.list_value().values(3).string_value();
+              for (auto &ch : model) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+              wait = pool_ai_replay_.request_wait(model, wait);
+              preempt = pool_ai_replay_.yield_requested &&
+                        model == pool_ai_replay_.yieldable_replay_model;
+            }
+            if (!pool_ai_replay_.yieldable_replay_model.empty() || !active_job_ || ai_inference_busy_.load(std::memory_order_acquire) ||
+                !pool_ai_queue_.empty())
+              message.busy_deadline = now + wait;
+          }
+          if (preempt) pool_ai_queue_.push_front(std::move(message));
+          else pool_ai_queue_.push_back(std::move(message));
           return true;
         }
       }
@@ -1896,6 +2049,23 @@ bool StratumV4Client::process_inbound_line(std::string_view line) {
     ping_ms_ =
         std::chrono::duration<double, std::milli>(now - rec.sent_at).count();
 
+    if (read_at != std::chrono::steady_clock::time_point{}) {
+      const auto handled_at = std::chrono::steady_clock::now();
+      using Milliseconds = std::chrono::duration<double, std::milli>;
+      std::osyncstream(std::cout)
+          << "{\"event\":\"STRATUM_SHARE_TIMING\",\"rpc_id\":" << rpc_id
+          << ",\"nonce\":\"" << rec.nonce << "\""
+          << ",\"submit_to_write_ms\":" << Milliseconds(rec.write_started_at - rec.submit_started_at).count()
+          << ",\"write_ms\":" << Milliseconds(rec.write_completed_at - rec.write_started_at).count()
+          << ",\"write_to_read_ms\":" << Milliseconds(read_at - rec.write_completed_at).count()
+          << ",\"kernel_to_read_ms\":"
+          << (socket_ && socket_->rx_read_at == read_at && socket_->kernel_to_read_ms
+                  ? std::to_string(*socket_->kernel_to_read_ms) : "null")
+          << ",\"read_to_handle_ms\":" << Milliseconds(handled_at - read_at).count()
+          << ",\"write_to_pending_ms\":" << Milliseconds(rec.sent_at - rec.write_completed_at).count()
+          << "}\n";
+    }
+
     const bool accepted =
         !has_error && res_it != fields.end() &&
         res_it->second.kind_case() == google::protobuf::Value::kBoolValue &&
@@ -1986,6 +2156,7 @@ bool StratumV4Client::process_inbound_line(std::string_view line) {
         lower_msg.find("missing job") != std::string::npos ||
         lower_msg.find("job does not exist") != std::string::npos) {
       ++stale_shares_;
+      ++stale_share_replies_;
       last_share_status_ = "REJECTED_STALE";
     } else if (err_code == static_cast<int>(ShareRejectCode::DuplicateShare) ||
                lower_msg.find("duplicate") != std::string::npos) {
@@ -2125,12 +2296,15 @@ void StratumV4Client::record_local_stale_drop(std::string_view job_id,
 }
 
 std::optional<std::uint64_t>
-StratumV4Client::submit_share(const VerifiedPoolShare &share) {
+StratumV4Client::submit_share(const VerifiedPoolShare &share, bool *stale_before_send) {
+  if (stale_before_send) *stale_before_send = false;
+  const auto submit_started_at = std::chrono::steady_clock::now();
   std::lock_guard lock(mutex_);
   if (!active_job_.has_value() ||
       active_job_->generation != share.job_generation ||
       active_job_->job_id != share.job_id) {
     ++stale_shares_;
+    if (stale_before_send) *stale_before_send = true;
     last_share_status_ = "STALE_BEFORE_SUBMIT";
     std::cout << "{\"event\":\"STRATUM_STALE_DROP\",\"job_id\":\""
               << json_escape(share.job_id) << "\",\"nonce\":\"" << share.nonce
@@ -2139,12 +2313,21 @@ StratumV4Client::submit_share(const VerifiedPoolShare &share) {
     return std::nullopt;
   }
 
+  need(share.daa_score == active_job_->header.daa_score,
+       "Share DAA does not match the active job");
+  need((!consensus::h18_active(share.daa_score) || share.walk_model) &&
+           (!share.walk_model || share.walk_model->matches(
+               active_job_->header.daa_score, active_job_->header.pom_tier,
+               active_job_->generation)),
+       "Share model snapshot does not match the active job");
+
   // Difficulty updates preserve the job generation and nonce cursor. A proof
   // built against its previous threshold can become ineligible while packing.
   // This is a stale target snapshot, not an invalid locally verified proof.
   if(share.effective_target!=active_job_->effective_target &&
       compare_target_u256(share.pow_value,active_job_->effective_target)>0) {
     ++stale_shares_;
+    if (stale_before_send) *stale_before_send = true;
     last_share_status_="STALE_TARGET_BEFORE_SUBMIT";
     std::cout<<"{\"event\":\"STRATUM_STALE_DROP\",\"job_id\":\""
              <<json_escape(share.job_id)<<"\",\"nonce\":\""<<share.nonce
@@ -2223,6 +2406,7 @@ StratumV4Client::submit_share(const VerifiedPoolShare &share) {
     oss << ",\"" << task_root_hex << "\"";
   }
   oss << "]}";
+  auto frame = std::move(oss).str();
 
   Hash ledger_id{};
   if(submission_ledger_) {
@@ -2244,12 +2428,19 @@ StratumV4Client::submit_share(const VerifiedPoolShare &share) {
   // Validation and serialization must finish before poisoning local dedup.
   // A failed/partial send remains reserved: its delivery is ambiguous.
   seen_nonces.insert(share.nonce);
-  if (!send_line_locked(oss.str())) {
+  const auto write_started_at = std::chrono::steady_clock::now();
+  if (!send_line_locked(std::move(frame))) {
+    // A short write can leave an unterminated JSON frame on the stream.
+    close_socket_locked();
+    state_ = ConnectionState::Reconnecting;
+    active_job_.reset();
+    job_generation_.fetch_add(1, std::memory_order_acq_rel);
     if(submission_ledger_)need(submission_ledger_->observe(ledger_id,network::SubmissionLedger::State::Unknown),"durable ambiguous pool send failed");
     record_error_locked("Failed transmitting mining.submit to pool");
     return std::nullopt;
   }
 
+  const auto write_completed_at = std::chrono::steady_clock::now();
   if(submission_ledger_)need(submission_ledger_->observe(ledger_id,network::SubmissionLedger::State::Sent),"durable sent receipt failed");
 
   // Emit the exact locked target snapshot after the wire write, outside its critical latency.
@@ -2279,6 +2470,9 @@ StratumV4Client::submit_share(const VerifiedPoolShare &share) {
   rec.task_root = committed_task_root;
   rec.satisfies_network_target = satisfies_net;
   rec.was_b64 = was_b64;
+  rec.submit_started_at = submit_started_at;
+  rec.write_started_at = write_started_at;
+  rec.write_completed_at = write_completed_at;
   rec.sent_at = std::chrono::steady_clock::now();
   pending_shares_[rpc_id] = rec;
 
@@ -2310,6 +2504,7 @@ StratumTelemetrySnapshot StratumV4Client::telemetry_snapshot() const {
   snap.accepted_shares = accepted_shares_;
   snap.rejected_shares = rejected_shares_;
   snap.stale_shares = stale_shares_;
+  snap.stale_share_replies = stale_share_replies_;
   snap.duplicate_shares = duplicate_shares_;
   snap.low_diff_shares = low_diff_shares_;
   snap.blocks_submitted = blocks_submitted_;
@@ -2333,7 +2528,7 @@ StratumTelemetrySnapshot StratumV4Client::telemetry_snapshot() const {
   snap.last_share_status = last_share_status_;
   snap.pool_telemetry_state=pool_telemetry_state_;
   snap.pool_metadata_sent=pool_metadata_sent_;snap.pool_metadata_acked=pool_metadata_acked_;
-  snap.pool_trace_ready=config_.pool_telemetry.trace_ready;
+  snap.pool_trace_ready=trace_ready_for_job_locked();
   return snap;
 }
 

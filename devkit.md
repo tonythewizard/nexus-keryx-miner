@@ -143,7 +143,7 @@ export NEXUS_ESCROW_TEST_DIR="$PWD/.local/escrow-tests"
 cargo test --locked --manifest-path ai-response-bridge/Cargo.toml
 ```
 
-The oracle manifest resolves public node crates from ignored `_deps/keryx-node-16d1864d835a`.
+The oracle manifest resolves public node crates from ignored `_deps/keryx-node-feeeaad8313c`.
 The fetch helper pins an official upstream commit and refuses to replace a
 different or dirty existing checkout. No locally modified node is included.
 To register oracle-dependent CTest fixtures, pass the absolute built oracle path

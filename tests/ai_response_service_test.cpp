@@ -736,9 +736,9 @@ int main(int argc,char **argv){
    using keryx::nexus::protocol::require_legacy_worker_era;
    require(flags("mainnet",140'114'999)==0 && flags("mainnet",140'115'000)==3,
            "mainnet H15 boundary differs from pinned official rules");
-   require(flags("testnet",3499)==0 && flags("testnet",3500)==3,
+   require(flags("testnet",0)==0 && flags("testnet",1)==27,
            "testnet attention gate must be distinct from disabled block tasks");
-   require(flags("mainnet",UINT64_MAX)==3 && flags("testnet",UINT64_MAX)==3,
+   require(flags("mainnet",UINT64_MAX)==59 && flags("testnet",UINT64_MAX)==59,
            "H15 attention must stay active and block tasks disabled at sentinel DAA");
    bool refused=false;try{require_legacy_worker_era("mainnet",140'115'000);}catch(const std::runtime_error&){refused=true;}
    require(refused,"legacy worker admitted the H15 era");
@@ -1159,6 +1159,111 @@ int main(int argc,char **argv){
     }else require(result==ServeResult::Failed&&service.count()==before,"H15 persistence failure reached SubmitTransaction");
    }
    std::cout<<"H15_NATIVE_SERVICE=PASS durable_before_submit=true private_tokens=SEALED fsync_failure=NO_SEND duplicate=NO_REGENERATION signed_response_recovery=PASS\n";
+  }
+  {
+    constexpr std::uint64_t daa = 171'205'000;
+    const auto decision_fixture = fixture(fs::path(argv[2]).parent_path() / "private-decision.req");
+    const auto request = parse_request(decision_fixture.tx, daa);
+    require(request && request->is_decision, "missing H18 decision fixture");
+    auto config = config_for(decision_fixture, dir / "h18-decision.journal");
+    config.model_id = request->model_id;
+    config.native_h15 = true;
+    AiResponseService svc(config);
+    svc.recover();
+    auto effects = effects_for(endpoint, infer, service, ipfs_api);
+    unsigned captures = 0;
+    bool awaiting = false;
+    bool persisted = false;
+    bool expire_during_inference = false;
+    effects.request_admission = [&](auto) {
+      return AiRequestAdmission{awaiting ? AiRequestAdmission::State::Awaiting
+                                        : AiRequestAdmission::State::NotYetKnown,
+                                expire_during_inference && captures ? daa + 501 : daa, daa + 500};
+    };
+    effects.infer_decision = [&](auto, const Request &) {
+      ++captures;
+      opoi::KevDecisionTrace capture;
+      capture.prompt.prompt_positions = 2;
+      capture.prompt.tokens.resize(2);
+      capture.prompt.ubatch = {2, 2};
+      capture.positions = {0, 1};
+      capture.head_rows.resize(2);
+      capture.prompt.leaves.resize(2 * 563);
+      capture.prompt.sequence_roots.emplace(2304);
+      capture.answer = {'K', 'X', 'D', 'A', 1, 0, 0, 0, 0, 0, 0, 0, 0};
+      return capture;
+    };
+    const auto before = service.count();
+    effects.persist_decision = [&](auto, std::span<const std::uint8_t> body, auto, auto,
+                                   const Request &bound_request, const opoi::KevDecisionTrace &capture) {
+      require(service.count() == before && bound_request.request_hash == request->request_hash &&
+              capture.prompt.leaves.size() == 2 * 563 && stock_response_trace_v2(body).has_value(),
+              "decision persistence lost its signed commitment or capture");
+      persisted = true;
+    };
+    const auto submit = effects.submit;
+    effects.submit = [&](const auto &tx, auto id) {
+      require(persisted, "decision submitted before persistence");
+      return submit(tx, id);
+    };
+    require(svc.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::WaitingReconciliation &&
+            captures == 0, "decision inferred without node admission");
+    awaiting = true;
+    {
+      auto expiring_config = config;
+      expiring_config.journal_path = dir / "h18-decision-expired-before-sign.journal";
+      AiResponseService expiring(expiring_config);
+      expiring.recover();
+      expire_during_inference = true;
+      require(expiring.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::Expired &&
+              captures == 1 && !persisted && service.count() == before,
+              "expired decision reached persistence or submission");
+      expire_during_inference = false;
+      captures = 0;
+    }
+    require(svc.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::Submitted && captures == 1 &&
+            service.count() == before + 1, "admitted decision was not submitted to the mock node");
+    const auto recorded = svc.journal().get(request->stable_id)->transaction_id;
+    const auto original_replay = config.journal_path.string() + ".kev-replay";
+    config.journal_path = dir / "h18-decision-recovered.journal";
+    const auto recovered_replay = config.journal_path.string() + ".kev-replay";
+    fs::copy(original_replay, recovered_replay, fs::copy_options::recursive);
+    AiResponseService restarted(config);
+    restarted.recover();
+    const auto restored = recover_h18_kev_replay(config.journal_path, request->request_hash,
+                                                  config.escrow_pubkey);
+    require(restored && restored->response_id == recorded &&
+            restored->capture.prompt.tokens == std::vector<std::int32_t>{0, 0} &&
+            restored->capture.prompt.ubatch == std::vector<std::uint32_t>{2, 2} &&
+            restored->capture.positions == std::vector<std::uint32_t>{0, 1} &&
+            restored->capture.head_rows.size() == 2 &&
+            restored->commitment.trace.prompt_positions == 2 &&
+            restored->commitment.tokens_root,
+            "restart could not recover the complete signed decision capture");
+    effects.reconcile = [&](std::string_view id) { return id == recorded; };
+    require(restarted.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::Duplicate &&
+            captures == 1 && service.count() == before + 1,
+            "restart lost original decision response identity");
+    for (const auto &entry : fs::directory_iterator(recovered_replay)) {
+      std::fstream corrupted(entry.path(), std::ios::in | std::ios::out | std::ios::binary);
+      const auto original_byte = corrupted.get();
+      corrupted.seekp(0);
+      corrupted.put(static_cast<char>(original_byte ^ 1));
+    }
+    fs::remove(config.journal_path);
+    AiResponseService damaged(config);
+    damaged.recover();
+    require(damaged.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::Failed &&
+            captures == 1 && service.count() == before + 1,
+            "restart used a damaged replay record");
+    config.journal_path = dir / "h18-decision-storage-error.journal";
+    AiResponseService failed_store(config);
+    failed_store.recover();
+    effects.persist_decision = [](auto &&...) {
+      throw std::runtime_error("injected H18 trace storage failure");
+    };
+    require(failed_store.serve(decision_fixture.tx, daa, {}, effects) == ServeResult::Failed &&
+            service.count() == before + 1, "decision with failed persistence reached SubmitTransaction");
   }
   server->Shutdown();
   if(pom)pom->stop();

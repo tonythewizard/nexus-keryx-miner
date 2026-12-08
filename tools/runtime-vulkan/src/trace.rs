@@ -84,6 +84,7 @@ impl TraceState {
     pub fn configure_sequence(&mut self, engine: &LlamaEngine, rows: &[[u32; 5]], n_attn: u32, n_recur: u32, heads: u32, interval: u32) -> Result<()> {
         // Disabling always succeeds, with or without a trace (the host releases scratch this way).
         if rows.is_empty() {
+            self.last = None;
             if self.seq.take().is_some() && self.leaves > 0 {
                 engine.trace_configure(&self.manifest, self.max_pos, None).map_err(TraceError::engine)?;
             }

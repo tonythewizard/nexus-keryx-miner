@@ -1510,14 +1510,14 @@ mod tests {
 
     #[test]
     fn prefix_manifest_selection_uses_acceptance_daa_and_verified_network() {
-        assert!(!prefix_active_for(TraceNetwork::Testnet, 3_499));
-        assert!(prefix_active_for(TraceNetwork::Testnet, 3_500));
+        assert!(!prefix_active_for(TraceNetwork::Testnet, 0));
+        assert!(prefix_active_for(TraceNetwork::Testnet, 1));
         assert!(!prefix_active_for(TraceNetwork::Mainnet, crate::protocol_rules::MAINNET_H15 - 1));
         assert!(prefix_active_for(TraceNetwork::Mainnet, crate::protocol_rules::MAINNET_H15));
         for tier in 0..4 {
-            let legacy = TierManifest::for_tier_on(TraceNetwork::Testnet, tier, 3_499).unwrap();
+            let legacy = TierManifest::for_tier_on(TraceNetwork::Testnet, tier, 0).unwrap();
             let current = TierManifest::for_tier(tier).unwrap();
-            assert!(TierManifest::for_tier_on(TraceNetwork::Testnet,tier,3_500).unwrap().chain.is_some());
+            assert!(TierManifest::for_tier_on(TraceNetwork::Testnet,tier,1).unwrap().chain.is_some());
             assert_eq!(legacy.entries.len() + 2, current.entries.len());
             assert_eq!(legacy.m_t, current.legacy().m_t);
             assert_eq!(TierManifest::for_tier_at(tier, crate::protocol_rules::MAINNET_H15 - 1).unwrap().m_t, legacy.m_t);
@@ -1618,8 +1618,8 @@ mod latest_policy_tests {
  use super::*;
  #[test] fn audit_all_uses_acceptance_network_and_exact_gate() {
   let seed=(0u32..).map(|i|*blake3::hash(&i.to_le_bytes()).as_bytes()).find(|s|!audited(s)).unwrap();
-  assert!(!audited_for(TraceNetwork::Testnet,3_499,&seed));
-  assert!(audited_for(TraceNetwork::Testnet,3_500,&seed));
+  assert!(!audited_for(TraceNetwork::Testnet,0,&seed));
+  assert!(audited_for(TraceNetwork::Testnet,1,&seed));
   assert!(!audited_for(TraceNetwork::Mainnet,crate::protocol_rules::MAINNET_H15-1,&seed));
   assert!(audited_for(TraceNetwork::Mainnet,crate::protocol_rules::MAINNET_H15,&seed));
  }
@@ -1727,14 +1727,14 @@ mod submission_era_tests {
     fn opening_envelope_uses_current_node_daa_across_activation() {
         let body=opening::Opening {response_txid:[8;32],points:vec![],links:vec![],experts:vec![],prefix:None,resid:None,roots:None}.encode();
         let seed=[9;32];
-        assert_eq!(opening_body_for_submission(&body,TraceNetwork::Testnet,3499,3400,&seed),Some(body.clone()));
-        let after=opening_body_for_submission(&body,TraceNetwork::Testnet,3500,3400,&seed).unwrap();
+        assert_eq!(opening_body_for_submission(&body,TraceNetwork::Testnet,0,0,&seed),Some(body.clone()));
+        let after=opening_body_for_submission(&body,TraceNetwork::Testnet,1,0,&seed).unwrap();
         assert_eq!(after,opening::seeded(&body,&seed).unwrap());
         assert_eq!(opening::seed_block(&after),Some(seed));
-        assert_eq!(opening_body_for_submission(&body,TraceNetwork::Testnet,3400,3500,&seed),Some(after.clone()));
+        assert_eq!(opening_body_for_submission(&body,TraceNetwork::Testnet,0,1,&seed),Some(after.clone()));
         assert_eq!(opening_body_for_submission(&body,TraceNetwork::Mainnet,u64::MAX,u64::MAX,&seed),Some(after.clone()));
-        assert!(opening_body_for_submission(&after,TraceNetwork::Testnet,3500,3500,&seed).is_none());
-        assert!(opening_body_for_submission(&[255],TraceNetwork::Testnet,3500,3500,&seed).is_none());
+        assert!(opening_body_for_submission(&after,TraceNetwork::Testnet,1,1,&seed).is_none());
+        assert!(opening_body_for_submission(&[255],TraceNetwork::Testnet,1,1,&seed).is_none());
     }
 }
 

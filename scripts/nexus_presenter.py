@@ -91,7 +91,7 @@ def dual_gpu_panels(frame, model, gpu, tab, force=False, preferences=None):
                         ('Mining mode', f"POOL ({active_pool_name})"),
                         ('Connection / ping', pool_conn),
                         ('Active pool', f"{active_pool_name} ({st.get('endpoint') or mm.get('pool_url') or 'N/A'})"),
-                        ('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {st.get('stale_shares', 0)} stale"),
+                        ('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {count(st.get('stale_share_replies'))} pool stale"),
                         ('Pool last error', st.get('last_error') or 'NONE'),
                         ('DAA / job', str(model.daa) + ' / ' + str(model.last_job)),
                         ('Fresh nonces / total', count(data['fresh_completed_total'])),
@@ -156,13 +156,15 @@ def dual_gpu_panels(frame, model, gpu, tab, force=False, preferences=None):
             ('Fresh rate · 1 / 10 / 60s', series('rtx')), ('Mstep/s · 10 / 60s', steps('rtx')),
             ('Work launched / done', count(counters.get('gpu_work_units_launched') if known else None) + ' / ' + count(counters.get('gpu_work_units_completed') if known else None)),
             ('Nonces fresh / stale', count(counters.get('eligible_attempts') if known else None) + ' / ' + count(counters.get('stale_work_discarded') if known else None)),
-            ('Completed stale', number(native.get('rates', {}).get('stale_work_fraction') * 100 if fresh and native.get('rates', {}).get('valid_stale_work_fraction') else None, '%')),
+            ('GPU work discarded', number(native.get('rates', {}).get('stale_work_fraction') * 100 if fresh and native.get('rates', {}).get('valid_stale_work_fraction') else None, '%')),
             ('Kernels/s · 10 / 60s', ' / '.join(number(native.get('rates', {}).get('kernels_s_'+w) if fresh and native.get('rates', {}).get('valid_'+w) else None) for w in ('10s', '60s'))),
             ('Kernel / H2D / D2H', ms('cuda_kernel') + ' / ' + ms('cuda_h2d') + ' / ' + ms('cuda_d2h')),
             ('Gather · wall / CPU', ms('gguf_gather_wall') + ' / ' + ms('gguf_gather_cpu')),
             ('Merkle · wall / CPU', ms('merkle_wall') + ' / ' + ms('merkle_cpu')),
             ('Proof build / Rust', ms('proof_build') + ' / ' + ms('rust_verify')),
             ('Proofs built / verified', count(counters.get('proofs_completed') if known else None) + ' / ' + count(counters.get('proofs_rust_verified') if known else None)),
+            ('Proofs discarded before submission', count(counters.get('proofs_stale') if known else None)),
+            ('Pool stale share replies', count(getattr(model, 'stratum', {}).get('stale_share_replies') if known else None)),
             ('Sent / ACK / DAG / chain', blocks('rtx'))]
         rx_rows = [('Device enabled', selection_status('amd_pom')),
             ('Mining state', state),
@@ -228,7 +230,7 @@ def dual_gpu_panels(frame, model, gpu, tab, force=False, preferences=None):
             active_pool_name = dashboard.pool_display_name(mm, st)
             totals_rows.insert(0, ('Mining mode / pool', f"POOL ({active_pool_name}) · {st.get('state', 'CONNECTED')} ({st.get('ping_ms', 0):.1f} ms)"))
             totals_rows.insert(1, ('Active pool endpoint', f"{active_pool_name} ({st.get('endpoint') or mm.get('pool_url') or 'N/A'})"))
-            totals_rows.insert(2, ('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {st.get('stale_shares', 0)} stale"))
+            totals_rows.insert(2, ('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {count(st.get('stale_share_replies'))} pool stale"))
             totals_rows.insert(3, ('Pool last error', st.get('last_error') or 'NONE'))
         frame.panels.append(panel('TOTALS / MATCHED UNITS AND WINDOWS', totals_rows, y=30, x=1))
 
@@ -327,7 +329,8 @@ def rig_panels(frame, model, gpu, tab, preferences):
             observed_rates.append(rate_value)
 
         if lane == 'rtx':
-            state = native.get('state', {}).get('mining', 'N/A') if fresh else 'STALE / N/A'
+            native_state = native.get('state', {}) if fresh else {}
+            state = (dashboard.native_ai_activity(native_state) or native_state.get('mining', 'N/A')) if fresh else 'STALE / N/A'
             workload = backend_names.get(backend, 'N/A / no live backend report')
         elif lane == 'rx':
             lane_state = model.amd_lane or {}
@@ -368,10 +371,13 @@ def rig_panels(frame, model, gpu, tab, preferences):
         row('Mining mode', f"POOL ({active_pool_name})" if is_pool else "SOLO (gRPC)"),
     ]
     if is_pool:
+        from nexus_mining_mode import pool_trace_status
+
         summary_rows.extend([
             row('Active pool', f"{active_pool_name} ({st.get('endpoint') or mm.get('pool_url') or 'N/A'})"),
-            row('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {st.get('stale_shares', 0)} stale"),
+            row('Pool diff / shares', f"diff {st.get('difficulty', 0):.4f} · {st.get('accepted_shares', 0)} acc / {st.get('rejected_shares', 0)} rej / {number(st.get('stale_share_replies'), decimals=0)} pool stale"),
             row('Connection / ping', pool_conn),
+            row('Pool AI service', pool_trace_status(st)),
             row('Pool last error', st.get('last_error') or 'NONE'),
         ])
     summary_rows.extend([

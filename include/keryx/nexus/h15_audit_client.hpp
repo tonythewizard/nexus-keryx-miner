@@ -17,7 +17,8 @@ public:
                  bool offline_diagnostics = false);
   ~H15AuditClient();
   AiTracedAnswer infer(std::string_view, std::uint32_t,
-                       const std::array<std::uint8_t, 32> &);
+                       const std::array<std::uint8_t, 32> &,
+                       std::optional<std::uint32_t> pool_prompt_len = std::nullopt);
   void commit(std::string_view, std::span<const std::uint8_t>, std::uint64_t,
               std::uint64_t);
   std::optional<std::string>

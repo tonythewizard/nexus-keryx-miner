@@ -1,4 +1,9 @@
 {
+  "ai-response-bridge/assets/trace-manifests/attn-h18-tier0.bin": {
+    "bytes": 42720,
+    "sha256": "58543491e9d49527cb04c4069c605633df3f5108524210df53d5b1ab7daabb46",
+    "upstream_commit": "d1cf8b5d463a033d447b6ea3c458392801e80067"
+  },
   "ai-response-bridge/assets/trace-manifests/attn-tier0.bin": {
     "bytes": 42643,
     "sha256": "75854c0efbbee3b57a9df67dc324d4e6229e18119aa42483a58038290eda6a00"
@@ -19,6 +24,11 @@
     "bytes": 60869,
     "sha256": "5862d2c55f55cf34d1c9b3f6ffe3e243e2a6e506562ecd8b3cdab5fcb5abb16f"
   },
+  "ai-response-bridge/assets/trace-manifests/chain-h18-tier0.bin": {
+    "bytes": 31540,
+    "sha256": "ae0bdd028ceeb0d1d55e3a82d8b4778d4e1c13612cc30719f05a85781b875b09",
+    "upstream_commit": "d1cf8b5d463a033d447b6ea3c458392801e80067"
+  },
   "ai-response-bridge/assets/trace-manifests/chain-tier0.bin": {
     "bytes": 31463,
     "sha256": "e36c05a9b56c5aee7f6e72d50c572a3169fdb73491761c7e2e708eb78acb04e7"
@@ -38,6 +48,11 @@
   "ai-response-bridge/assets/trace-manifests/chain-tier4.bin": {
     "bytes": 48649,
     "sha256": "96394c7df973bb7f5d5965fbf96414f4d3fef449adb045cfb3cb107e61adfc60"
+  },
+  "ai-response-bridge/assets/trace-manifests/h18-tier0.bin": {
+    "bytes": 19765,
+    "sha256": "fd3f0d58535907e71a263849304d0d1c0999b7f9dcc7667e6866d3742e14793d",
+    "upstream_commit": "d1cf8b5d463a033d447b6ea3c458392801e80067"
   },
   "ai-response-bridge/assets/trace-manifests/tier0.bin": {
     "bytes": 19689,

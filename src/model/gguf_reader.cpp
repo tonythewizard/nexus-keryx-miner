@@ -53,6 +53,66 @@ consensus::Hash hash_bytes(const void*p,std::size_t n){blake3_hasher h;blake3_ha
 consensus::Hash pair_hash(const consensus::Hash&a,const consensus::Hash&b){std::array<std::uint8_t,64> in{};std::copy(a.begin(),a.end(),in.begin());std::copy(b.begin(),b.end(),in.begin()+32);return hash_bytes(in.data(),in.size());}
 std::string field(const std::string &json,const std::string &key){std::smatch m;const auto re=std::regex("\\\""+key+"\\\"\\s*:\\s*([0-9]+)");if(!std::regex_search(json,m,re))throw std::runtime_error("sidecar missing numeric field: "+key);return m[1].str();}
 consensus::Hash byte_array(const std::string&json,const std::string&key){std::smatch m;const auto re=std::regex("\\\""+key+"\\\"\\s*:\\s*\\[([^\\]]*)\\]");if(!std::regex_search(json,m,re))throw std::runtime_error("sidecar missing byte array: "+key);std::stringstream s(m[1].str());consensus::Hash h{};for(std::size_t i=0;i<h.size();i++){unsigned v;char comma;if(!(s>>v)||v>255)throw std::runtime_error("invalid sidecar byte array: "+key);h[i]=static_cast<std::uint8_t>(v);if(i+1<h.size()&&!(s>>comma&&comma==','))throw std::runtime_error("invalid sidecar byte array separator: "+key);}s>>std::ws;if(!s.eof())throw std::runtime_error("sidecar byte array has excess values: "+key);return h;}
+constexpr unsigned nexus_checkpoint_interval = 6;
+constexpr unsigned supr_checkpoint_interval = 5;
+
+std::uint64_t checkpoint_bytes(std::uint64_t count, unsigned interval) {
+  std::uint64_t bytes = 0;
+  for (unsigned level = 0; ; ++level) {
+    if (count == 1 || (level > 0 && level % interval == 0)) {
+      if (count > (std::numeric_limits<std::uint64_t>::max() - bytes) / 32)
+        throw std::runtime_error("sparse checkpoint size overflow");
+      bytes += count * 32;
+    }
+    if (count == 1) return bytes;
+    count = count / 2 + count % 2;
+  }
+}
+
+// Authenticate the SUPR checkpoints against the existing canonical sidecar digest.
+// Check every higher stored level against the same level-5 data used for that digest.
+void verify_supr_sidecar(const std::filesystem::path &path, std::uint64_t chunks,
+                          const consensus::Hash &expected_digest,
+                          const consensus::Hash &expected_root) {
+  using Hash = consensus::Hash;
+  platform::ReadOnlyFile input(path);
+  const auto identity = input.identity();
+  auto count = chunks / 32 + (chunks % 32 != 0);
+  if (count < 2 || count > (256U << 20) / sizeof(Hash))
+    throw std::runtime_error("SUPR checkpoint exceeds verification budget");
+  std::vector<Hash> nodes(static_cast<std::size_t>(count));
+  input.read_at(nodes.data(), nodes.size() * sizeof(Hash), 0);
+  std::uint64_t offset = nodes.size() * sizeof(Hash);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+    throw std::runtime_error("SUPR sidecar digest initialization failed");
+  std::array<Hash, 1024> stored{};
+  for (unsigned level = supr_checkpoint_interval + 1; ; ++level) {
+    for (std::size_t i = 0; i < count; i += 2)
+      nodes[i / 2] = pair_hash(nodes[i], nodes[i + 1 < count ? i + 1 : i]);
+    count = count / 2 + count % 2;
+    if ((count == 1 || level % nexus_checkpoint_interval == 0) &&
+        EVP_DigestUpdate(digest.get(), nodes.data(), count * sizeof(Hash)) != 1)
+      throw std::runtime_error("SUPR sidecar digest update failed");
+    if (count == 1 || level % supr_checkpoint_interval == 0) {
+      for (std::size_t i = 0; i < count; i += stored.size()) {
+        const auto batch = std::min<std::size_t>(stored.size(), count - i);
+        input.read_at(stored.data(), batch * sizeof(Hash), offset);
+        offset += batch * sizeof(Hash);
+        if (!std::equal(stored.begin(), stored.begin() + batch, nodes.begin() + i))
+          throw std::runtime_error("SUPR checkpoint data is inconsistent");
+      }
+    }
+    if (count == 1) break;
+  }
+  Hash actual{};
+  unsigned length = 0;
+  if (EVP_DigestFinal_ex(digest.get(), actual.data(), &length) != 1 ||
+      length != actual.size() || actual != expected_digest ||
+      nodes.front() != expected_root || input.identity() != identity)
+    throw std::runtime_error("SUPR sidecar canonical verification failed");
+}
+
 consensus::Hash sha256_file(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("cannot read sidecar tree");EVP_MD_CTX*ctx=EVP_MD_CTX_new();if(!ctx)throw std::runtime_error("SHA-256 context allocation failed");consensus::Hash out{};unsigned n=0;std::vector<char>b(1024*1024);bool ok=EVP_DigestInit_ex(ctx,EVP_sha256(),nullptr)==1;while(ok&&f){f.read(b.data(),static_cast<std::streamsize>(b.size()));auto got=f.gcount();if(got>0)ok=EVP_DigestUpdate(ctx,b.data(),static_cast<std::size_t>(got))==1;}ok=ok&&EVP_DigestFinal_ex(ctx,out.data(),&n)==1;EVP_MD_CTX_free(ctx);if(!ok||n!=out.size())throw std::runtime_error("SHA-256 tree digest failed");return out;}
 }
 
@@ -140,15 +200,46 @@ consensus::Hash ReadOnlyGguf::recompute_root(const ScanGuard&guard,std::uint64_t
 }
 SidecarStatus ReadOnlyGguf::verify_sidecar(const std::filesystem::path&tree,const std::filesystem::path&metadata,const consensus::Hash&model,const consensus::Hash&root,std::uint64_t chunks)const{
   std::ifstream mf(metadata);if(!mf)throw std::runtime_error("sidecar metadata unavailable");std::string json((std::istreambuf_iterator<char>(mf)),{});if(field(json,"format_version")!="1"||field(json,"layout_version")!="1"||field(json,"chunk_size")!="32"||field(json,"checkpoint_interval")!="6")throw std::runtime_error("unsupported sidecar format/layout");
-  SidecarStatus s;s.chunk_count=std::stoull(field(json,"n_chunks"));s.gguf_size=std::stoull(field(json,"gguf_size"));s.tree_size=std::stoull(field(json,"tree_size"));s.declared_root=byte_array(json,"root");s.tree_sha256=byte_array(json,"tree_sha256");if(byte_array(json,"model_id")!=model)throw std::runtime_error("sidecar model id mismatch");if(s.chunk_count!=chunks||chunks!=chunk_count_)throw std::runtime_error("sidecar chunk count mismatch");if(s.gguf_size!=file_size_)throw std::runtime_error("sidecar GGUF size mismatch");if(s.declared_root!=root)throw std::runtime_error("sidecar consensus root mismatch");std::uint64_t cnt=s.chunk_count,expected_size=0;std::uint32_t level=0;while(true){const bool stored=(level>0&&level%6==0)||cnt==1;if(stored){if(cnt>std::numeric_limits<std::uint64_t>::max()/32||expected_size>std::numeric_limits<std::uint64_t>::max()-cnt*32)throw std::runtime_error("sidecar tree size overflow");expected_size+=cnt*32;}if(cnt==1)break;cnt=cnt/2+cnt%2;level++;}if(s.tree_size!=expected_size)throw std::runtime_error("sidecar sparse checkpoint layout size mismatch");if(!std::filesystem::is_regular_file(tree)||std::filesystem::file_size(tree)!=s.tree_size)throw std::runtime_error("sidecar tree missing or size mismatch");if(sha256_file(tree)!=s.tree_sha256)throw std::runtime_error("sidecar tree SHA-256 mismatch");std::ifstream tf(tree,std::ios::binary);tf.seekg(-32,std::ios::end);consensus::Hash stored{};tf.read(reinterpret_cast<char*>(stored.data()),32);if(!tf||stored!=s.declared_root)throw std::runtime_error("sidecar terminal root mismatch");return s;
+  SidecarStatus s;
+  s.chunk_count = std::stoull(field(json, "n_chunks"));
+  s.gguf_size = std::stoull(field(json, "gguf_size"));
+  s.tree_size = std::stoull(field(json, "tree_size"));
+  s.declared_root = byte_array(json, "root");
+  s.tree_sha256 = byte_array(json, "tree_sha256");
+  if (byte_array(json, "model_id") != model) throw std::runtime_error("sidecar model id mismatch");
+  if (s.chunk_count != chunks || chunks != chunk_count_) throw std::runtime_error("sidecar chunk count mismatch");
+  if (s.gguf_size != file_size_) throw std::runtime_error("sidecar GGUF size mismatch");
+  if (s.declared_root != root) throw std::runtime_error("sidecar consensus root mismatch");
+  if (s.tree_size != checkpoint_bytes(chunks, nexus_checkpoint_interval))
+    throw std::runtime_error("sidecar sparse checkpoint layout size mismatch");
+  if (!std::filesystem::is_regular_file(tree)) throw std::runtime_error("sidecar tree missing");
+  const auto actual_size = std::filesystem::file_size(tree);
+  if (actual_size == s.tree_size) {
+    if (sha256_file(tree) != s.tree_sha256) throw std::runtime_error("sidecar tree SHA-256 mismatch");
+    std::ifstream tf(tree, std::ios::binary);
+    tf.seekg(-32, std::ios::end);
+    consensus::Hash stored{};
+    tf.read(reinterpret_cast<char *>(stored.data()), stored.size());
+    if (!tf || stored != s.declared_root) throw std::runtime_error("sidecar terminal root mismatch");
+  } else if (actual_size == checkpoint_bytes(chunks, supr_checkpoint_interval)) {
+    verify_supr_sidecar(tree, chunks, s.tree_sha256, root);
+    s.tree_size = actual_size;
+  } else {
+    throw std::runtime_error("sidecar tree size mismatch");
+  }
+  return s;
 }
 
 SparseMerkleIndex::SparseMerkleIndex(const ReadOnlyGguf&gguf,std::filesystem::path tree)
   : SparseMerkleIndex(gguf,std::move(tree),true) {}
 SparseMerkleIndex::SparseMerkleIndex(const ReadOnlyGguf&gguf,std::filesystem::path tree,bool resident_upper):gguf_(gguf),tree_(std::move(tree)){
   if(gguf_.chunk_count()%32!=0)throw std::runtime_error("sparse tile proof currently requires a whole-tile H6 model");
+  if (!std::filesystem::is_regular_file(tree_)) throw std::runtime_error("sparse Merkle tree missing");
+  const auto bytes_on_disk = std::filesystem::file_size(tree_);
+  checkpoint_interval_ = bytes_on_disk == checkpoint_bytes(gguf_.chunk_count(), nexus_checkpoint_interval)
+      ? nexus_checkpoint_interval : supr_checkpoint_interval;
   std::uint64_t count=gguf_.chunk_count(),offset=0;std::uint32_t level=0;
-  while(true){const bool stored=(level>0&&level%6==0)||count==1;if(stored){checkpoints_.push_back({level,offset,count});if(count>std::numeric_limits<std::uint64_t>::max()/32||offset>std::numeric_limits<std::uint64_t>::max()-count*32)throw std::runtime_error("sparse checkpoint offset overflow");offset+=count*32;}if(count==1)break;count=count/2+count%2;level++;}
+  while(true){const bool stored=(level>0&&level%checkpoint_interval_==0)||count==1;if(stored){checkpoints_.push_back({level,offset,count});if(count>std::numeric_limits<std::uint64_t>::max()/32||offset>std::numeric_limits<std::uint64_t>::max()-count*32)throw std::runtime_error("sparse checkpoint offset overflow");offset+=count*32;}if(count==1)break;count=count/2+count%2;level++;}
   total_levels_=level+1;if(!std::filesystem::is_regular_file(tree_)||std::filesystem::file_size(tree_)!=offset)throw std::runtime_error("sparse Merkle tree size does not match official layout");
   tree_file_ = std::make_unique<platform::ReadOnlyFile>(tree_);
   // Pin only the upper sparse checkpoint and its derived levels. Never load the
@@ -327,7 +418,7 @@ std::vector<consensus::Hash> SparseMerkleIndex::tile_path(std::uint64_t tile)con
   while(count>1){const auto sibling=(idx^1U)<count?(idx^1U):idx;consensus::Hash node{};
     if(level<upper_levels_.size() && !upper_levels_[level].empty()){
       node=upper_levels_[level].at(sibling);
-    }else if(level==5){const auto key=merkle_cache_key(level,sibling);bool found=false;
+    }else if(level==5 && checkpoint_interval_==nexus_checkpoint_interval){const auto key=merkle_cache_key(level,sibling);bool found=false;
       {std::lock_guard lock(cache_mutex_);const auto it=path_cache_.find(key);if(it!=path_cache_.end()){path_cache_hits_++;node=it->second;found=true;}else path_cache_misses_++;}
       if(!found){node=tile_root(sibling);cache_node(level,sibling,node);}
     }else if(slab_count && level>=6 && level<12) {
@@ -343,7 +434,7 @@ std::vector<consensus::Hash> SparseMerkleIndex::tile_path(std::uint64_t tile)con
     }else{
       const auto exact=std::find_if(checkpoints_.begin(),checkpoints_.end(),[&](const Checkpoint&cp){return cp.level==level;});
       if(exact!=checkpoints_.end())node=cached_node(level,sibling);
-      else{const auto src=(level/6)*6;const std::uint64_t span=1ULL<<(level-src);node=subtree(sibling*span,span,src);}
+      else{const auto src=(level/checkpoint_interval_)*checkpoint_interval_;const std::uint64_t span=1ULL<<(level-src);node=subtree(sibling*span,span,src);}
     }
     path.push_back(node);idx>>=1;count=count/2+count%2;level++;
   }

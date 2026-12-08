@@ -88,7 +88,14 @@ pub fn verify_bytes(c: &[u8], tr: &[u8], proof_bytes: &[u8]) -> String {
             seed
         );
         let target_met = claimed_pow.iter().rev().cmp(target.iter().rev()) != Ordering::Greater;
-        let era = if daa >= crate::v5::H16_ACTIVATION_DAA { "H16" } else { "H15" };
+        use keryx_consensus_core::config::params::{H16_ACTIVATION_DAA, H18_ACTIVATION_DAA};
+        let era = if daa >= H18_ACTIVATION_DAA {
+            "H18"
+        } else if daa >= H16_ACTIVATION_DAA {
+            "H16"
+        } else {
+            "H15"
+        };
         return format!("OFFICIAL_RUST_REAL_MODEL=PASS era={era} states=257 offsets=256 Borsh=BYTE_IDENTICAL proof_bytes={} generation={} seed_binding=PASS negative_tile_sibling_pad_root_tier_nonce_timestamp_borsh=PASS target_satisfied={} container={}",wire.len(),generation,target_met,if target_met {"PASS"} else {"TARGET_NOT_MET"});
     }
     let official_offsets = pom_v4::v4_offset_chain(seed, &v4.tiles, chunks / 32);

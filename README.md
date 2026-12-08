@@ -1,240 +1,179 @@
-# Nexus Keryx Miner
+<h1 align="center">Nexus Keryx Miner (<code>nexus-keryx-miner</code>) — v0.0.5 (H18)</h1>
 
-**An experimental, source-first Proof-of-Model miner with a native GPU worker, independent proof verification and a local desktop control surface.**
+<p align="center">
+  <strong>Native C++20 / CUDA / Vulkan Proof-of-Model Miner, Independent Rust Verifier &amp; Tauri v2 Desktop Control Surface for Keryx H18.</strong>
+</p>
 
-Nexus brings Keryx mining, AI service status, wallet authorization, escrow monitoring and GPU telemetry into a unified desktop application and cross-platform native CLI. The mining engine is primarily C++20 with CUDA and Vulkan support; Rust components handle independent verification and signing-related work, while Python provides local control and presentation services. The desktop is built with Tauri 2.
+<p align="center">
+  <a href="https://github.com/tonythewizard/nexus-keryx-miner/releases/latest"><img src="https://img.shields.io/github/v/release/tonythewizard/nexus-keryx-miner?color=orange" alt="Latest Release" /></a>
+  <a href="https://github.com/tonythewizard/nexus-keryx-miner/actions/workflows/source-gates.yml"><img src="https://img.shields.io/github/actions/workflow/status/tonythewizard/nexus-keryx-miner/source-gates.yml?label=source%20gates" alt="Source Gates CI" /></a>
+  <a href="https://github.com/tonythewizard/nexus-keryx-miner/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/tonythewizard/nexus-keryx-miner/windows.yml?label=CLI%20builds" alt="Cross-Platform CLI Builds" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="GPL-3.0-only License" /></a>
+  <img src="https://img.shields.io/badge/Core-C%2B%2B20%20%7C%20CUDA%20%7C%20Vulkan%20%7C%20Rust-00599C.svg" alt="C++20 CUDA Vulkan Rust" />
+  <img src="https://img.shields.io/badge/protocol-Keryx%20H18%20(v1.6.9%20%2F%20v0.6.4)-2ea44f.svg" alt="Keryx H18 Protocol" />
+  <img src="https://img.shields.io/badge/platform-Linux%20x86--64%20%7C%20Windows%20x64-informational.svg" alt="Linux and Windows" />
+</p>
 
-> **Project status — experimental 0.0.5 source.** Native Linux and Windows CLI build workflows are available. CUDA/Vulkan execution, H16 parameters, multipool transport and AI components are implemented to different validation levels. Pool AI draw/opening interoperability, restart recovery and sustained hardware performance require additional acceptance tests; do not treat protocol names or successful compilation as certification. Models, trees, keys and installation state remain external inputs. See the [validation scope](docs/validation-scope.md).
+<p align="center">
+  <img src="docs/screenshots/hero-overview.png" alt="Nexus Keryx Miner desktop overview showing PoM hashrate, GPU telemetry, AI service status, and escrow monitoring" width="920" />
+</p>
 
-![Nexus desktop overview](docs/screenshots/hero-overview.png)
+> **Experimental Source-First Miner:** Nexus is intended for developers and advanced operators compiling against their own authorized toolchains, model weights, Merkle trees, and wallet/escrow configuration. Models, sidecar trees, keys, and local installation state remain strictly outside Git. See [`docs/validation-scope.md`](docs/validation-scope.md) and [`docs/upstream-protocol-sync.md`](docs/upstream-protocol-sync.md) for exact verification boundaries.
 
-*The screenshots below are from a local development installation. Wallet identifiers, key paths, key identifiers, balances and identifying session details have been obscured. Values visible in the screenshots are illustrative observations from that installation, not reproducible benchmarks or claims of general hardware support.*
+---
 
-See the [0.0.5 release notes](docs/release-0.0.5.md) (and previous [0.0.4 notes](docs/release-0.0.4.md)) for changes and validation limits. The current [validation scope](docs/validation-scope.md) takes precedence over those notes for assurance claims.
+### Why Nexus Keryx Miner?
 
-## What Nexus does
+Most Proof-of-Model setups split node mining, Stratum pool transport, verifiable inference tracing, escrow tracking, and GPU telemetry across unrelated scripts and terminal logs. **Nexus Keryx Miner** unifies a **native C++20 GPU solver (CUDA Driver API &amp; Vulkan)**, an **independent Rust consensus oracle &amp; signing bridge**, and a **Tauri v2 desktop control surface** around explicit cryptographic and operational trust boundaries.
 
-- **GPU lanes:** separate NVIDIA CUDA and AMD Vulkan workers with device controls. They share host, thermal and power resources; hardware admission and validation are device specific.
-- **H16 parameters:** DAA-dependent pad sizing is implemented. VRAM admission can reject workloads; it does not guarantee freedom from memory exhaustion.
-- **Stratum multipool transport:** direct pool connections and failover are implemented. A durable receipt journal suppresses uncertain resends; live alias/failover reconciliation remains separate.
-- **Pool AI integration:** native NVIDIA H15 traced responses and durable openings are exercised with a real GPU against a pool simulator, including worker restart. Public pool escrow approval and acceptance remain separate. See the [method matrix](docs/validation-scope.md).
-- **Standard 2-decimal Power Efficiency:** real-time telemetric reporting of individual GPU and rig-wide power draw and efficiency (`kH/W`, `MH/W`, `H/W`) aligned with upstream standards.
-- **Native Cross-Platform CLI:** automated GitHub Actions matrix compiling native Linux x86-64 and Windows x64 (MSVC) binaries, Rust verifier, and matching inference runtime without WSL dependencies.
-- **Desktop UI v0.0.5 parity (100% English):** clean, English interface with responsive 4-column tables for Single GPU, Dual GPU, and Rig Fleet views with unblocked vertical scrolling (`overflow-y: auto !important`).
-- **Native Proof-of-Model execution:** current-job handling, nonce scheduling, device-side PoM work, witness construction, target checks and explicit submission boundaries.
-- **Independent verification:** a Rust oracle can verify canonical proof material independently of the optimized GPU execution path.
-- **GPU monitoring and selection:** separate device visibility, workload selection, admission checks, telemetry and guarded handoff; a device shown in the UI is not necessarily admitted for mining.
-- **AI service integration:** tracks model readiness, assignments, responses and deadlines; AI work takes priority over new mining batches when authorized and available.
-- **Wallet and escrow workflows:** protected wallet configuration, delegation/certificate validation, UTXO and claim visibility, and distinct states for RPC acknowledgment and on-chain confirmation.
-- **Local controls and diagnostics:** desktop actions, a loopback API and an optional authenticated MCP service, with source proposals isolated from the running miner.
+#### 1. Keryx H18 Hardfork Alignment (`v1.6.9` / `v0.6.4` / `suprminer v0.18.4`)
+- **Mainnet H18 Consensus &amp; 8-Tier Pad Schedule:** Synchronized with `keryx-node v1.6.9` (`feeeaad8`, mainnet H18 activation at DAA **`171,205,000`**) and `keryx-miner v0.6.4` (`d1cf8b5`), including the full 8-tier H18 lineup (*Kev-4B* Tier 0 through *DeepSeek-V4.1-Flash* Tier 7), historical and H18 pad schedules, and verified Tier 0 trace manifests (`h18-tier0`, `attn-h18-tier0`, `chain-h18-tier0`).
+- **Zero-Duplication Contiguous CUDA PoM v5 Engine:** Performs name-matched canonical tensor gathering (`plan_canonical_gather`) against the resident ABI 16 `libkeryx-llama` weight blob, filling host-resident holes (such as `token_embd.weight`) in place with **zero extra weight allocations**, unlocking the contiguous **`v5_lockstep2` (6 KiB smem)** CUDA walk kernel.
+- **Monotonic Era Admission &amp; Walk-Bound Snapshots:** Enforces monotonic DAA era progression so late pre-H18 jobs cannot regress the active era, drains retired lanes before era transitions, and binds an immutable [`WalkModelSnapshot`](include/keryx/nexus/walk_model_snapshot.hpp) (model ID, Merkle root, chunk count, pad spec, generation) to every walk through proof verification and submission.
 
-## Hardware and Architecture Support Matrix
+#### 2. Independent Rust Verification &amp; Verifiable AI Service
+- **Independent Rust Consensus Oracle ([`oracle-rust/`](oracle-rust/)):** Validates canonical PoM v4/v5 proofs, dense and compressed attention openings (`AttnOpening` &amp; `CompAttnOpening`), FP16 recurrent block scale rounding, wide output phase budgets, and H18 decision commitments independently of the GPU search path.
+- **Verifiable Inference Bridge ([`ai-response-bridge/`](ai-response-bridge/)):** Handles authorized Schnorr response signing, trace persistence, deterministic restart recovery, deadline/admission rechecks immediately before signing and send, and extended system prompt &amp; untraced DeepSeek V4.1 formatting.
+- **Live-Request Priority &amp; Replay Yielding:** Implements `suprminer v0.18.4` (`03e6a69`) safe-boundary opening replay preemption ([`replay_boundary.hpp`](include/keryx/nexus/replay_boundary.hpp)) — allowing same-model live pool requests to preempt active audit opening replays (capped at 2 yields, 20 s wait budget) while reporting explicit `inference` / `audit_replay` telemetry without false stall warnings.
 
-| Architecture / Vendor | Execution Backend | Supported Hardware | Scope & Capabilities |
-| --- | --- | --- | --- |
-| **NVIDIA GeForce RTX** | CUDA Driver API (SM 8.6, 8.9, 12.0) | RTX 30 Series (Ampere), RTX 40 Series (Ada Lovelace), RTX 50 Series | Resident CUDA kernel, tensor-core solver, chaseless solver, native PoM execution, H15/H16 adaptive context |
-| **AMD Radeon** | Vulkan runtime (`tools/runtime-vulkan`) loaded by `nexus-live-vulkan-worker` | RX 7000 (RDNA3, validated on RX 7900 XT); RDNA2/RDNA1 and RDNA4 by capability, not yet run on that hardware | PoM v5 walk over llama.cpp's resident weights (matrix cores on RDNA3/4, `v_dot4` otherwise), OPoI challenge inference, traced H15 pool AI (`--enable-ai-response`). See [Vulkan runtime](docs/vulkan-runtime.md) |
-| **AMD Radeon (research)** | Vulkan 1.3 / Buffer Device Address (BDA) | RX 400 / RX 500 (Polaris) | JIT/BDA SPIR-V walk research paths (`experiments/vulkan_jit`, `consensus/vulkan-bda`) |
-| **Host / Independent Oracle** | Rust & C++20 | Linux x86-64, Windows x64 | Independent proof verification against pinned protocol, deterministic test suite, consensus audits |
+#### 3. Standalone Stratum v4 Pool &amp; Decentralized Solo Workflows
+- **Standalone Stratum v4 Pool Mining (Zero Node / Zero IPFS):** Connects directly to H18-compatible Stratum pools (**Suprnova**, **KeryxPool**, **Communist Pool**, **Nodvexa**, **Cryo Pool**) with multi-pool failover, job-DAA capability negotiation, durable share receipt journaling, and aligned solo/pool AI refusal policy.
+- **Decentralized Solo Node Mining (Local `keryxd` gRPC):** Streams live block templates over gRPC (`127.0.0.1:22110`), verifies every winning proof against the independent Rust oracle before submission, and separates RPC acknowledgment, DAG observation, and chain selection states.
+- **Escrow, Wallet &amp; Local Control Surface:** Protected wallet/delegation validation (never a seed manager), read-only escrow UTXO/strike monitoring, 2-decimal power efficiency telemetry (`kH/W`, `MH/W`), optional authenticated loopback Agent API &amp; MCP diagnostics, and a 9-page Tauri v2 desktop UI.
 
-## Mining Workflows: Stratum Pool vs Solo Node
+---
 
-Nexus implements two experimental operational workflows:
+### Hardware &amp; Backend Support Matrix
 
-1. **Standalone Stratum v4 Pool Mining (Zero Node / Zero IPFS):**
-   - Connects directly to community stratum pools such as **Suprnova** (`stratum+tcp://...`) or **KeryxPool**.
-   - Operates directly in pool mode without needing a local `keryxd` node, RocksDB chain data, or local Kubo IPFS daemon.
-   - Built-in multi-pool failover: automatically re-subscribes, negotiates extranonce/target difficulty, and redirects work if a primary pool becomes unreachable.
-   - Pool AI draw/opening interoperability and durable reconnect recovery require further implementation and acceptance tests.
+| Architecture / Vendor | Backend | Target Hardware | Scope &amp; Capabilities |
+| :--- | :--- | :--- | :--- |
+| **NVIDIA GeForce RTX** | CUDA Driver API (`SM 8.6 / 8.9 / 12.0`) | RTX 30 (Ampere), RTX 40 (Ada), RTX 50 | Contiguous resident `v5_lockstep2` CUDA solver, zero-dup canonical gather, ABI 16 `Kev-4B` H18 PoM &amp; self-test, Solo gRPC &amp; Stratum v4 pool |
+| **AMD Radeon** | Vulkan runtime ([`tools/runtime-vulkan/`](tools/runtime-vulkan/)) via `nexus-live-vulkan-worker` | RX 7000 (RDNA3); RDNA1/2/4 by capability | Resident Vulkan PoM v5 walk, OPoI challenge inference, traced pool AI (`--enable-ai-response`). See [`docs/vulkan-runtime.md`](docs/vulkan-runtime.md) |
+| **AMD Radeon (Research)** | Vulkan 1.3 / Buffer Device Address (BDA) | RX 400 / RX 500 (Polaris) | Experimental JIT/BDA SPIR-V walk paths ([`experiments/vulkan_jit/`](experiments/vulkan_jit/)) |
+| **Host / Oracle &amp; Bridge** | Rust &amp; C++20 | Linux x86-64, Windows x64 | Independent proof oracle, H18 decision/opening codecs, deterministic CTest/Rust/Python test suites |
 
-2. **Decentralized Solo Mining (Local Node & gRPC):**
-   - Connects directly to a local or remote `keryxd` node via gRPC (`127.0.0.1:22110`).
-   - Receives raw block templates, performs native Proof-of-Model nonce solving, constructs block submissions, and validates chain acceptance independently.
+---
 
-## Downloads and Windows
+### Screenshots
 
-The [Native CLI workflow](https://github.com/tonythewizard/nexus-keryx-miner/actions/workflows/windows.yml)
-builds Windows and Linux executables, the Rust verifier and matching inference
-runtime, runs CPU/API tests and packages ZIP/tar.gz archives with runtime dependencies, licenses and SHA-256 checksums.
-Successful workflow runs provide the preview under **Artifacts**. Tagged downloads
-appear on the [Releases page](https://github.com/tonythewizard/nexus-keryx-miner/releases).
-Only a completed packaging job produces a downloadable binary archive.
+*Screenshots are captured from a local development session with wallet identifiers, key paths, and balances obscured; values shown are illustrative only.*
 
-| Distribution | Scope |
-| --- | --- |
-| Linux x86-64 | CLI preview built on Ubuntu 24.04; existing desktop available from source |
-| Windows x64 preview | Native CLI, NVIDIA SM 8.6, explicit local profile; no WSL requirement |
-| Windows desktop, Windows AMD/Vulkan, macOS | Not included in the preview; AMD/Vulkan builds from source ([Vulkan runtime](docs/vulkan-runtime.md)) |
+| Overview &amp; Live PoM Telemetry | Per-GPU Monitoring &amp; Controls |
+| :---: | :---: |
+| <img src="docs/screenshots/01-overview.png" alt="Overview page with PoM hashrate, chain job, and recent activity" width="460" /> | <img src="docs/screenshots/02-gpu.png" alt="GPU page with per-device metrics, utilization, power, and VRAM" width="460" /> |
+| *Landing view separating PoM hashrate, eligible nonces, job invalidations, proof verification, and staged block submission status.* | *Per-GPU telemetry cards covering backend, clocks, temperature, power draw, VRAM, kernel latency, and independent device controls.* |
 
-See **[Native Windows setup and builds](docs/windows.md)** for prerequisites,
-package verification, private configuration and the exact validation limits.
-The CLI archives remain experimental. Native H15 tier-0 CUDA paths have local
-GPU/mock validation; live H15 chain acceptance and Windows GPU execution remain
-unvalidated. Compilation and CPU tests do not certify GPU execution of the
-exact downloadable archives.
+| AI Service &amp; Verifiable Inference | Escrow &amp; Strike Monitoring |
+| :---: | :---: |
+| <img src="docs/screenshots/03-ai-service.png" alt="AI Service page showing model readiness, request lifecycle, and pause state" width="460" /> | <img src="docs/screenshots/04-escrow.png" alt="Escrow page tracking delegation validity, UTXOs, strikes, and claims" width="460" /> |
+| *Tracks configured model readiness, AI request lifecycle (received, assigned, sent, confirmed), deadlines, and PoM preemption activity.* | *Monitors delegation status, mature UTXOs, claim eligibility, strike counts, and settlement states without conflating RPC acks with finality.* |
 
-## Desktop walkthrough
+| Filtered Operational Log | Wallet &amp; Authorization Status |
+| :---: | :---: |
+| <img src="docs/screenshots/05-log.png" alt="Log page with category filters for AI, submission, job, and error events" width="460" /> | <img src="docs/screenshots/06-wallet.png" alt="Wallet page showing authorization, delegation validation, and status" width="460" /> |
+| *Structured event stream filterable by AI, submission, job, and error categories for live diagnostics.* | *Read-only wallet authorization, delegation certificate validation, and payout status (private keys remain strictly external).* |
 
-Nexus has nine pages. Together they expose the state of a local installation without requiring every subsystem to be managed from a terminal.
+| Development API / MCP &amp; Setup | Miner &amp; Desktop Controls |
+| :---: | :---: |
+| <img src="docs/screenshots/07-development.png" alt="Development page showing local Agent API and MCP diagnostics status" width="460" /> | <img src="docs/screenshots/08-setup.png" alt="Setup page with version, node connection, GPU identity, and configuration checks" width="460" /> |
+| *Optional authenticated local Agent API and read-only MCP diagnostics with isolated worktree proposals.* | *First-run configuration checks for node sync, escrow key selection, delegation certificate, and GPU capability refresh.* |
 
-### 1 · Overview
+<p align="center">
+  <img src="docs/screenshots/09-controls.png" alt="Controls page with explicit miner stop/restart actions and desktop UI preferences" width="460" /><br />
+  <em>Explicit miner stop/restart confirmation controls and desktop presentation preferences.</em>
+</p>
 
-![Overview](docs/screenshots/01-overview.png)
+---
 
-The landing page summarizes the running session. It presents the primary GPU's PoM hash rate, power consumption, eligible nonce throughput, PoM steps per second and stale completed-work ratio. A second panel follows the chain job, mining state, work invalidations, proof verification and escrow availability. Block processing is displayed as separate stages—validated target, submission attempt, RPC acknowledgment, DAG observation and observed chain selection—rather than combining them into a single success counter. A recent-activity feed connects events to the running session. Rate windows, missing values and source freshness are kept separate.
-
-### 2 · GPU
-
-![GPU device monitoring and controls](docs/screenshots/02-gpu.png)
-
-Per-device cards report enabled state, selected workload, execution backend, device utilization, graphics clock, temperature, power and VRAM. Where available, the page also displays all-work and fresh-work rates, completed and discarded nonces, kernel timings, gather/Merkle time, Rust proof construction and submission counters. The primary CUDA lane and a secondary device are presented independently; combined statistics are withheld when source counters are incomplete or incompatible.
-
-A GPU toggle expresses a requested change, not an automatic compatibility guarantee. A secondary AMD card can appear for inventory or offline diagnostics without being admitted to production PoM work. The interface does not imply universal Vulkan support or unlimited multi-GPU scheduling.
-
-### 3 · AI Service
-
-![AI service readiness](docs/screenshots/03-ai-service.png)
-
-Shows which model is configured, whether the inference adapter reports readiness, the current service state and the lifecycle of AI requests: received, assigned, sent and confirmed where observable. Deadline, pending-request, last-observed-inference, error and PoM pause-reason fields help distinguish genuine service activity from an idle but prepared model. The worker prioritizes authorized AI requests while preserving mining state and resuming eligible mining work afterward. The model in the screenshot belongs to the local installation and is not bundled with this repository.
-
-### 4 · Escrow
-
-![Escrow and strike monitoring](docs/screenshots/04-escrow.png)
-
-The escrow view tracks delegation validity, mature outputs, available UTXOs, the nominal claim pool, claim eligibility, missing inputs, strikes, and income/claim status. It distinguishes available rewards, assembled claims and RPC acknowledgment from confirmed settlement. Rules such as maturity, ownership, duplicate spending and the current claim window remain part of the underlying workflow; a visible claim count alone is not proof of finality.
-
-### 5 · Log
-
-![Filtered operational event log](docs/screenshots/05-log.png)
-
-A consolidated event stream for node jobs, PoM work, AI requests, escrow and submission transitions. Filters select all events or focus on AI, submission, job and error categories. Timestamps and event classes make it easier to diagnose refreshes, state transitions and failures without conflating unrelated workflows. The displayed sample contains operational event categories and generic chain/job diagnostics; sensitive wallet and session identifiers are not shown.
-
-### 6 · Wallet
-
-![Wallet and payout status](docs/screenshots/06-wallet.png)
-
-Displays local wallet authorization, certificate validation, payout source and read-only status gathered from configured services. When available, balance, indexed mining income, inference income, selected blocks and freshness indicators are reported separately. The wallet page is a status and authorization view, not a wallet seed manager. Its displayed payout address and amounts are intentionally redacted in the public gallery; private signing material is not distributed with the source.
-
-### 7 · Development
-
-![Developer API and MCP status](docs/screenshots/07-development.png)
-
-Surfaces the optional authenticated MCP service and local Agent API: whether they are enabled, endpoint availability, request counters, authentication status, permission scopes and latest command outcomes. Supported workflows include diagnostics, controlled development proposals and explicitly gated live commands. Source proposals are applied in isolated Git worktrees, not deployed automatically to the running worker. API and MCP keys are sensitive operational credentials; only redacted key identifiers appear in the gallery.
-
-### 8 · Setup
-
-![Setup and installation status](docs/screenshots/08-setup.png)
-
-Groups first-run requirements and local configuration: installed source version, manual update checks, payout address, escrow key selection, public-key display, delegation certificate, wallet authorization, node connection and GPU identification. It also exposes AMD diagnostic availability and a manual capability refresh. Configuration is held outside the source tree; live wallet/key values shown during setup must never be committed. Automatic binary updates remain disabled for this public source distribution: the legacy updater expects a private repository and a different artifact workflow.
-
-### 9 · Controls
-
-![Miner and desktop controls](docs/screenshots/09-controls.png)
-
-Provides explicit miner stop/restart requests through the existing controllers and desktop-only preferences for GPU presentation, font size, neon intensity and Matrix color selection. The GPU layout setting changes presentation; it does not quietly enable or disable mining devices. Sensitive actions require confirmation and must preserve the configured wallet, node and journal boundaries.
-
-## Processing model
+### Architecture &amp; Core Components
 
 ```text
-Current node template
-        │
-        ▼
-Freshness and job lease checks
-        │
-        ▼
-Authorized GPU work / nonce scheduling
-        │
-        ▼
-PoM result and witness construction
-        │
-        ▼
-Independent Rust verification + target check
-        │
-        ▼
-Payout / delegation authorization
-        │
-        ▼
-Block assembly → RPC submission → chain observation
+  [ Local keryxd gRPC / Stratum v4 Pool ]
+                    │
+                    ▼
+  [ Monotonic Era Admission & Job Lease Queue ] ──► [ WalkModelSnapshot (Model + Root + Pad) ]
+                    │                                               │
+                    ▼                                               ▼
+  [ CUDA Resident v5_lockstep2 / Vulkan Worker ] ◄──(Preempt / Yield)── [ AI Service & Opening Replay ]
+                    │                                                               │
+                    ▼                                                               ▼
+  [ Independent Rust Oracle (oracle-rust) ]                         [ Signed Bridge (ai-response-bridge) ]
+                    │                                                               │
+                    ▼                                                               ▼
+  [ Durable Submission Ledger → Block / Share Submit ]              [ Local IPFS / Pool AI / Tauri v2 UI ]
 ```
 
-These are separate trust boundaries. An acknowledged RPC request is not a chain confirmation, and a proof that passes a local test is not evidence that a live block will be accepted. AI requests can temporarily preempt the relevant mining lane; only authorized and ready models should be selected. Escrow claims follow their own validation and reconciliation path.
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **Native Miner &amp; Consensus** | [`src/model/`](src/model/), [`consensus/`](consensus/) | C++20 job scheduling, H18 PoM v4/v5 consensus, contiguous CUDA resident solver, witness construction, and walk-bound snapshots. |
+| **Network &amp; Stratum v4** | [`src/network/`](src/network/), [`include/keryx/nexus/`](include/keryx/nexus/) | Solo gRPC client, Stratum v4 multi-pool failover, durable submission ledgers, AI response service, and `OpeningReplayBoundary` yielding. |
+| **Vulkan Runtime** | [`src/gpu/`](src/gpu/), [`tools/runtime-vulkan/`](tools/runtime-vulkan/) | Cross-vendor AMD Vulkan resident PoM v5 walk engine and experimental BDA/JIT SPIR-V paths. |
+| **Independent Proof Oracle** | [`oracle-rust/`](oracle-rust/) | Independent Rust verifier pinned to `keryx-node v1.6.9` (`feeeaad8`) covering PoM v5, attention/compressed openings, residual &amp; recurrent proofs. |
+| **Signing &amp; Trace Bridge** | [`ai-response-bridge/`](ai-response-bridge/) | Rust bridge for Schnorr response signing, H18 protocol rules, trace manifest verification, durable audit store, and recovery. |
+| **Desktop &amp; Local Services** | [`nexus-ui-desktop/`](nexus-ui-desktop/), [`scripts/`](scripts/) | Tauri v2 desktop shell, Python telemetry presenter, wallet/escrow status readers, pool/mode manager, and optional Agent API/MCP. |
+| **Assets, Docs &amp; Gates** | [`tools/`](tools/), [`docs/`](docs/), [`.github/workflows/`](.github/workflows/) | Verified hex-encoded trace manifests, upstream sync docs, privacy/Gitleaks security gate ([`tools/security_gate.py`](tools/security_gate.py)), and CI builds. |
 
-## Technology and repository layout
+---
 
-| Component | Technology / location | Responsibility |
-| --- | --- | --- |
-| Native miner | C++20 · `src/model/`, `consensus/` | Job scheduling, PoM execution, witness and submission logic |
-| CUDA backend | CUDA Driver API · `consensus/cuda_walk.cpp` and CUDA sources | GPU proof work with device-specific admission |
-| Experimental Vulkan | Vulkan · `src/gpu/`, `experiments/vulkan_jit/` | Guarded non-CUDA execution and restricted source-to-SPIR-V research |
-| Proof oracle | Rust · `oracle-rust/` | Independent validation against pinned protocol sources |
-| Response/signing bridge | Rust · `ai-response-bridge/` | Authorized response serialization, trace and signing-related logic |
-| Local services | Python · `scripts/` | Wallet/status reads, GPU control policy, API/MCP, telemetry and UI presenter |
-| Desktop | Tauri 2 · `nexus-ui-desktop/` | Native window, tray and typed control surface |
-| Protocol and upstream inputs | `proto/`, `vendor/`, `THIRD_PARTY.md` | Wire formats, imported code and license notices |
-| Publication checks | `.github/workflows/`, `tools/security_gate.py` | Source privacy scans, history checks and offline policy tests |
+### Quick Start &amp; Building from Source
 
-## Build and validation
+#### Prebuilt CLI Previews
+Automated Linux x86-64 and Windows x64 (MSVC, no WSL) CLI preview archives with SHA-256 checksums are built by the [CLI workflow](.github/workflows/windows.yml) and published on [**GitHub Releases**](https://github.com/tonythewizard/nexus-keryx-miner/releases). See [`docs/windows.md`](docs/windows.md) for Windows setup and verification details.
 
-This project is intended for developers compiling against their own compatible toolchains and authorized runtime inputs. A useful **offline CPU-only** starting point, from a fresh checkout with the prerequisites in [devkit.md](devkit.md), is:
+#### Offline CPU Build &amp; Verification (Linux)
+A deterministic, offline starting point that builds CPU consensus/network targets and runs tests without touching GPUs, wallets, or live networks (see [`devkit.md`](devkit.md) for full CUDA, gRPC, Vulkan, and Rust prerequisites):
 
-```sh
+```bash
 mkdir -p .local/tmp
 export TMPDIR="$PWD/.local/tmp" TMP="$PWD/.local/tmp" TEMP="$PWD/.local/tmp"
 export PYTHONDONTWRITEBYTECODE=1
+
+# 1. Decode and verify pinned trace manifests & source assets
 python3 tools/prepare_assets.py
-cmake -S . -B build/cpu -G Ninja \
+
+# 2. Configure & build offline CPU suite
+cmake -S . -B .local/tmp/cpu -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DNEXUS_ENABLE_GRPC=OFF \
   -DNEXUS_ENABLE_CUDA=OFF \
   -DNEXUS_ENABLE_VULKAN_JIT=OFF
-cmake --build build/cpu --parallel 1
-ctest --test-dir build/cpu --output-on-failure
+cmake --build .local/tmp/cpu --parallel 4
+ctest --test-dir .local/tmp/cpu --output-on-failure
 ```
 
-This configuration performs CPU-only builds and deterministic tests; it does **not** start a miner or establish CUDA, Vulkan, inference, escrow, mainnet or live hardware acceptance. See [devkit.md](devkit.md) for the dependency list, platform boundaries, Rust oracle build, GPU compilation and external runtime requirements.
+#### Full CUDA + gRPC + Rust Oracle Build (Linux)
+```bash
+# Build independent Rust H18 oracle & verify bridge tests
+cargo build --release --locked --manifest-path oracle-rust/Cargo.toml
+cargo test --locked --manifest-path ai-response-bridge/Cargo.toml
 
-## Scope and known limitations
+# Configure & build CUDA + gRPC workers
+cmake -S . -B .local/tmp/h18-grpc -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DNEXUS_ENABLE_GRPC=ON \
+  -DNEXUS_ENABLE_CUDA=ON \
+  -DNEXUS_RUST_ORACLE="$PWD/oracle-rust/target/release/nexus-m21-oracle"
+cmake --build .local/tmp/h18-grpc --parallel 4
 
-- **Linux x86-64** is the development baseline. Native Windows CLI porting and CI are available as an experimental preview; Windows GPU execution and macOS support are not established.
-- Current native CUDA kernels target **SM 8.6** and require an explicit runtime GPU UUID and compatible runtime dependencies.
-- The **Vulkan backend is experimental**; visibility of AMD or Intel options in controls does not demonstrate tested support for those GPUs. Device admission and proof parity must be established on the actual target hardware.
-- The source baseline does not establish complete H15 verifiable inference support, arbitrary multi-GPU scheduling or a portable installation flow.
-- Preview packages are unsigned; this repository does not provide an automatic binary-update channel. The legacy updater expects a private repository; leave automatic updates disabled here.
-- Live operation requires external model weights, a compatible inference adapter, Merkle data, independent proof verifier, a synced node, and local wallet/delegation configuration. **Never commit those runtime materials.**
-- Screenshots document one local runtime session, not reproducible performance measurements or universal feature validation.
+# Run privacy & secret publication gate before staging/committing
+python3 tools/security_gate.py
+```
 
-## Security and contributing
+---
 
-Secrets, wallet keys, delegation certificates, machine identifiers, model files, service data and logs belong outside Git. This repository runs publication checks for disallowed files, private identifiers, credential-like values and reachable Git history. The checks reduce exposure risk but cannot replace manual review.
+### Security, Scope &amp; Upstream Acknowledgments
 
-Please read [SECURITY.md](SECURITY.md) before reporting vulnerabilities or publishing changes. Report suspected vulnerabilities privately rather than through a public issue or PR; private disclosure must be enabled by the repository owner. Developer documentation is in [devkit.md](devkit.md), and provenance/license details are in [THIRD_PARTY.md](THIRD_PARTY.md).
+- **Security &amp; Hygiene:** Never commit model weights, wallet keys, delegation certificates, GPU UUIDs, or runtime logs. Read [`SECURITY.md`](SECURITY.md) before reporting vulnerabilities and [`devkit.md`](devkit.md) before modifying source files.
+- **Validation Scope:** See [`docs/validation-scope.md`](docs/validation-scope.md), [`docs/upstream-protocol-sync.md`](docs/upstream-protocol-sync.md), [`docs/pool-compatibility.md`](docs/pool-compatibility.md), and [`docs/release-0.0.5.md`](docs/release-0.0.5.md) for exact protocol pins and per-backend validation limits.
+- **Upstream Ecosystem Citations:** Built upon protocols, specifications, and reference implementations from:
+  - **[Keryx-Labs/keryx-node](https://github.com/Keryx-Labs/keryx-node):** H18 consensus parameters (`v1.6.9`), PoM v5 pad schedules, and verifiable inference verification.
+  - **[Keryx-Labs/keryx-miner](https://github.com/Keryx-Labs/keryx-miner):** Reference miner (`v0.6.4`), Stratum verifiable inference tracing, compressed attention phase handling, canonical tensor gather, and trace manifests.
+  - **[ocminer / keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) ([Suprnova](https://suprnova.cc)):** Stratum v4 pool protocol, `v0.18.4` live-request replay preemption, and community pool infrastructure.
+  - **[shmutalov / keryx-miner-rdna3](https://github.com/shmutalov/keryx-miner-rdna3):** AMD RDNA3 Vulkan PoM walk and in-process Vulkan llama.cpp runtime (`vendor/keryx-miner-rdna3`).
+  - **Community Mining Pools:** Stratum v4 interoperability testing with **[Suprnova](https://suprnova.cc)**, **[KeryxPool](https://keryxpool.com)**, and community operators.
 
-## Upstream Citations and Acknowledgments
+---
 
-Nexus builds upon, extends, and incorporates protocols, specifications, and reference implementations from the upstream Keryx ecosystem and community contributors:
+### License
 
-- **[Suprnova](https://suprnova.cc) (`ocminer` / [keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr)):**
-  - Pioneering the Stratum v4 pool mining protocol implementation for Keryx.
-  - Stratum pool job dispatcher, share difficulty target negotiation, and failover mechanics.
-  - Active hosting and testing of community mining pool infrastructure.
-- **[shmutalov](https://github.com/shmutalov) ([keryx-miner-rdna3](https://github.com/shmutalov/keryx-miner-rdna3), [keryx-wallet-extension](https://github.com/shmutalov/keryx-wallet-extension)):**
-  - Vulkan PoM walk and in-process llama.cpp Vulkan engine, vendored in `vendor/keryx-miner-rdna3` and built into the AMD runtime (`tools/runtime-vulkan`).
-  - SPIR-V shader optimizations and Buffer Device Address (BDA) memory walking for Proof-of-Model chunks.
-  - Client-side wallet interaction patterns and Schnorr transaction signing references.
-- **[Keryx-Labs/keryx-miner](https://github.com/Keryx-Labs/keryx-miner) (Slash):**
-  - Protocol v0.6.0 Stratum verifiable inference tracing and cryptographic audit openings (`mining.ai_draw`, `mining.ai_opening`, commit `d434fdb`).
-  - High-precision 2-decimal power efficiency calculations (`kH/W`, `MH/W`, `H/W`, commit `fc9f315d`).
-  - Dynamic context laddering and VRAM headroom management (commit `126dac97`).
-  - Sibling rank hashing and load sharing across multi-rig deployments (commits `ae8e38eb`, `5b4b88b1`, `b0d9d18e`).
-- **[Keryx-Labs/keryx-node](https://github.com/Keryx-Labs/keryx-node):**
-  - Hardfork 16 DAA scheduling, consensus parameter verification, and node v1.6.7-PoM specifications (commit `bd2f35a7`).
-- **[ocminer](https://github.com/ocminer) ([keryx-miner-supr](https://github.com/ocminer/keryx-miner-supr) / suprminer):**
-  - Stratum v4 pool mining protocol implementation and community pool infrastructure.
-- **[shmutalov](https://github.com/shmutalov) ([keryx-miner-rdna3](https://github.com/shmutalov/keryx-miner-rdna3)):**
-  - AMD GPU Vulkan runtime implementation and RDNA3 architecture support.
-- **Community Mining Pools:**
-  - Public Stratum v4 protocol compatibility testing and integration support from **[Suprnova](https://suprnova.cc)** and **[KeryxPool](https://keryxpool.com)**.
-
-## License
-
-Nexus's original contributions are licensed under **GNU GPL-3.0-only**; see [LICENSE](LICENSE). Imported source retains the applicable third-party notices described in [THIRD_PARTY.md](THIRD_PARTY.md). External weights, GPU toolkits and runtime libraries are not relicensed here.
+Nexus's original contributions are licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](LICENSE). Imported upstream components retain their original licenses and notices as documented in [`THIRD_PARTY.md`](THIRD_PARTY.md). External model weights, GPU toolkits, and runtime libraries are not relicensed here.

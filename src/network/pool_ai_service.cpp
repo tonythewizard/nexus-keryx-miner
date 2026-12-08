@@ -1,3 +1,4 @@
+#include "keryx/nexus/replay_boundary.hpp"
 #include "keryx/nexus/json_integer_wire.hpp"
 #include "keryx/nexus/pool_ai_service.hpp"
 #include "keryx/nexus/platform/io.hpp"
@@ -194,8 +195,8 @@ std::string decode_private_prompt(std::string_view bytes) {
   return to_utf8_lossy(inflated);
 }
 
-std::string decode(std::string_view s) {
-  need(!s.empty() && s.size() <= max_prompt, "Pool AI prompt bounds");
+std::string decode(std::string_view s, std::size_t &opened_size) {
+  need(!s.empty() && s.size() <= 4 * ((max_prompt + 2) / 3), "Pool AI prompt bounds");
   if (s.size() % 4 == 0 && s.size() <= 4 * ((max_prompt + 2) / 3)) {
     std::string out(3 * (s.size() / 4), '\0');
     auto n = EVP_DecodeBlock(reinterpret_cast<unsigned char *>(out.data()),
@@ -209,12 +210,15 @@ std::string decode(std::string_view s) {
       if (n >= 0 && static_cast<std::size_t>(n) <= max_prompt) {
         out.resize(static_cast<std::size_t>(n));
         if (b64(out) == s) {
+          opened_size = out.size();
           return decode_private_prompt(out);
         }
       }
     }
   }
   // Fallback: If not canonical base64, treat as raw text prompt
+  need(s.size() <= max_prompt, "Pool AI raw prompt bounds");
+  opened_size = s.size();
   return decode_private_prompt(s);
 }
 struct Fd {
@@ -406,7 +410,8 @@ PoolAiService::PoolAiService(std::filesystem::path root, const Hash &model,
 }
 std::string PoolAiService::handle(std::string_view scope,
                                   std::string_view worker,
-                                  std::string_view wire) {
+                                  std::string_view wire, std::uint64_t job_daa,
+                                  std::function<bool()> replay_yield_requested) {
   std::lock_guard lock(mutex_);
   need(scope.size() <= 1024 && !scope.empty() && worker.size() <= 256 &&
            !worker.empty() && wire.size() <= 2U << 20,
@@ -435,28 +440,45 @@ std::string PoolAiService::handle(std::string_view scope,
         if (v[1].kind_case() == Val::kStringValue) seed_str = v[1].string_value();
         else if (v[1].kind_case() == Val::kNumberValue) seed_str = std::to_string(static_cast<std::uint64_t>(v[1].number_value()));
       }
-      if (v.size() > 3 && v[3].kind_case() == Val::kStringValue && v[3].string_value().size() == 64) {
-        need(hash(v[3]) == model_, "Pool AI model not served");
-      }
+      need(hash(v[3]) == model_, "Pool AI model not served");
+      need(!consensus::h18_active(job_daa), "H18 requires a qualified decision trace producer");
       auto tokens = (v.size() > 5) ? integer(v[5]) : 64ULL;
       if (tokens == 0 || tokens > 4096) tokens = 64ULL;
       std::uint64_t flags = (v.size() > 6) ? integer(v[6]) : 0ULL;
-      auto prompt = decode(text(v[4]));
+      std::size_t opened_size = 0;
+      auto prompt = decode(text(v[4]), opened_size);
       need(!prompt.empty(), "Pool AI empty prompt");
 
-      std::uint64_t declared_prompt_len = prompt.size();
-      const bool has_trace_ext = (v.size() >= 8 && v[7].kind_case() == Val::kStructValue);
-      if (has_trace_ext) {
-        auto tr_it = v[7].struct_value().fields().find("trace");
-        if (tr_it != v[7].struct_value().fields().end() && tr_it->second.kind_case() == Val::kStructValue) {
-          const auto &t = tr_it->second.struct_value();
-          auto plen_it = t.fields().find("prompt_len");
-          if (plen_it != t.fields().end()) {
-            declared_prompt_len = integer(plen_it->second);
-          }
+      std::uint64_t declared_prompt_len = opened_size;
+      std::uint64_t previous_prompt_len = prompt.size();
+      const Obj *trace = nullptr;
+      if (v.size() >= 8 && v[7].kind_case() == Val::kStructValue) {
+        const auto &extension = v[7].struct_value().fields();
+        const auto it = extension.find("trace");
+        if (it != extension.end() && it->second.kind_case() == Val::kStructValue)
+          trace = &it->second.struct_value();
+      }
+      const bool trace_required = job_daa >= consensus::pom_v5_activation_daa;
+      need(trace || !trace_required, "Pool AI trace is required after activation");
+      if (trace) {
+        const auto &fields = trace->fields();
+        const auto chain = fields.find("chain");
+        need(chain != fields.end() && chain->second.bool_value(), "Pool AI chain trace is required");
+        if (trace_required) {
+          const auto attention = fields.find("attention");
+          need(attention != fields.end() && attention->second.bool_value(),
+               "Pool AI attention trace is required after activation");
+        }
+        // Both native dispatchers are admitted for tier 0 only.
+        need(integer(at(*trace, "tier")) == 0, "Pool AI tier does not match the loaded model");
+        const auto plen = fields.find("prompt_len");
+        if (plen != fields.end()) {
+          declared_prompt_len = integer(plen->second);
+          previous_prompt_len = declared_prompt_len;
         }
       }
-      if (declared_prompt_len > max_prompt) declared_prompt_len = max_prompt;
+      declared_prompt_len = std::min<std::uint64_t>(declared_prompt_len, 65536);
+      previous_prompt_len = std::min<std::uint64_t>(previous_prompt_len, max_prompt);
 
       // Correlating RPC IDs are excluded from the identity.
       const auto identity = hex(request) + seed_str + hex(model_) + ":" +
@@ -473,7 +495,9 @@ std::string PoolAiService::handle(std::string_view scope,
       Stored stored;
       if (bytes) {
         stored = unpack(*bytes);
-        need(text(at(stored.meta, "fingerprint")) == fingerprint,
+        const auto stored_fingerprint = text(at(stored.meta, "fingerprint"));
+        need(stored_fingerprint == fingerprint ||
+                 stored_fingerprint == hex(digest(std::to_string(previous_prompt_len) + ":" + identity)),
              "Pool AI conflicting duplicate request");
       } else {
         std::size_t count = 0;
@@ -504,7 +528,8 @@ std::string PoolAiService::handle(std::string_view scope,
         need(count < 2048 && total < (4ULL << 30),
              "Pool trace retention capacity reached");
         auto capture =
-            infer_(prompt, static_cast<std::uint32_t>(tokens), request);
+            infer_(prompt, static_cast<std::uint32_t>(tokens), request,
+                   static_cast<std::uint32_t>(declared_prompt_len));
         need(!capture.answer.answer.empty() &&
                  capture.answer.answer.size() <= max_prompt &&
                  !capture.answer.sealed_plaintext.empty() &&
@@ -532,18 +557,19 @@ std::string PoolAiService::handle(std::string_view scope,
       for (auto s : {std::string(worker), task_id, hex(request), hex(model_),
                      text(at(stored.meta, "answer"))})
         *args.add_values() = value(s);
-      if (has_trace_ext) {
-        Obj trace;
-        (*trace.mutable_fields())["trace"] = at(stored.meta, "trace");
-        (*trace.mutable_fields())["body"] = at(stored.meta, "body");
-        *args.add_values() = value(std::move(trace));
+      if (trace) {
+        Obj trace_reply;
+        (*trace_reply.mutable_fields())["trace"] = at(stored.meta, "trace");
+        (*trace_reply.mutable_fields())["body"] = at(stored.meta, "body");
+        *args.add_values() = value(std::move(trace_reply));
       }
       return frame("mining.ai_response", std::move(args));
     }
   } catch (const std::exception &e) {
-    std::cerr << "POOL_AI_HANDLE ERROR: " << e.what() << " wire=" << wire << std::endl;
+    std::cerr << "POOL_AI_HANDLE ERROR: " << e.what() << std::endl;
     throw;
   }
+  OpeningReplayBoundary replay_boundary(std::move(replay_yield_requested));
   need(method == "mining.ai_opening" && v.size() >= 3 && v.size() <= 6,
        "Pool AI opening method/arity");
   auto request = hash(v[0]), response = hash(v[1]), seed = hash(v[2]);
@@ -589,13 +615,16 @@ std::string PoolAiService::handle(std::string_view scope,
       need(*prior ==
                std::vector<std::uint8_t>(response.begin(), response.end()),
            "Pool response identity changed");
+    ::keryx::nexus::ai::OpeningReplayBoundary::checkpoint();
     auto body = open_(stored.capture, request, response, seed, path, previous);
+    OpeningReplayBoundary::checkpoint();
     need(!body.empty() && body.size() <= 512U << 10, "Pool opening body bound");
     if (!prior)
       publish(binding, response);
     *args.add_values() = value(hex(body));
     *args.add_values() = value("");
   } catch (const std::exception &) {
+    OpeningReplayBoundary::checkpoint();
     *args.add_values() = value("");
     *args.add_values() =
         value("Nexus could not verify or recover this opening");

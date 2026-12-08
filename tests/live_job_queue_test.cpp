@@ -60,6 +60,28 @@ int main() {
       throw std::runtime_error("cooperative close did not invalidate and wake consumer");
     if (queue.published_count() != 3 || queue.duplicate_count() != 1)
       throw std::runtime_error("queue counters mismatch");
+    LiveJobQueue era_queue;
+    const auto gate = consensus::h18_activation_daa;
+    auto pre_h18 = fields(4);
+    pre_h18.daa_score = gate - 1;
+    auto post_h18 = fields(5);
+    post_h18.daa_score = gate + 1;
+    if (era_queue.publish(pre_h18) != LiveJobQueue::PublishResult::Published)
+      throw std::runtime_error("pre-H18 job refused before the gate");
+    auto retired = era_queue.wait_pop();
+    if (era_queue.publish(post_h18) != LiveJobQueue::PublishResult::Published ||
+        retired->lease.valid() || era_queue.submission_allowed(retired->generation))
+      throw std::runtime_error("H18 did not retire the old generation");
+    auto current = era_queue.wait_pop();
+    if (era_queue.publish(pre_h18) != LiveJobQueue::PublishResult::RetiredEra ||
+        !era_queue.owns_snapshot(*current))
+      throw std::runtime_error("late pre-H18 job displaced H18 work");
+    era_queue.invalidate();
+    if (era_queue.publish(pre_h18) != LiveJobQueue::PublishResult::RetiredEra)
+      throw std::runtime_error("job invalidation reset the model era");
+    post_h18.daa_score = gate;
+    if (era_queue.publish(post_h18) != LiveJobQueue::PublishResult::Published)
+      throw std::runtime_error("same-era DAA regression was refused");
     std::cout << "LIVE_JOB_QUEUE=PASS canonical_duplicate_same_generation=true duplicate_refresh_coalesced=true virtual_chain_immediate_invalidation=true monotone_generations=3 stale_cancel=PASS close=PASS\n";
     return 0;
   } catch (const std::exception &e) {

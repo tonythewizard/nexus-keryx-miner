@@ -32,6 +32,7 @@ pub unsafe extern "C" fn nexus_ai_h15_manifest(network:u32,tier:u32,accepted_daa
         let Some(net)=Network::from_ffi(network) else {return -1;};
         if tier>4 {return -2;}
         if !net.trace_active(accepted_daa) {return -10;}
+        if net.h18_active(accepted_daa) {return -2;}
         let attn=net.attention_active(accepted_daa);
         let Some(m)=TierManifest::for_tier_on(if network==0 {TraceNetwork::Mainnet} else {TraceNetwork::Testnet},tier as u8,accepted_daa) else {return -2;};
         let Some(raw)=(if attn {TierManifest::raw_attn(tier as u8)} else {TierManifest::raw_chain(tier as u8)}) else {return -2;};
@@ -76,7 +77,7 @@ mod tests {
                 let m=TierManifest::parse(&raw[..bytes]).unwrap();assert_eq!(m.m_t,info.manifest_root);
             }
         }
-        for(network,tier,daa,code) in [(2,0,3500,-1),(0,5,u64::MAX,-2),(0,0,3500,-10),(1,0,3499,-10)] {
+        for(network,tier,daa,code) in [(4,0,3500,-1),(0,5,u64::MAX,-2),(0,0,3500,-10),(1,0,0,-10)] {
             let mut info=TraceManifestInfo::default();let(mut n,mut r)=(17,19);
             assert_eq!(unsafe{nexus_ai_h15_manifest(network,tier,daa,std::ptr::null_mut(),0,&mut n,std::ptr::null_mut(),0,&mut r,&mut info)},code);
             assert_eq!((n,r),(17,19));assert_eq!(info,TraceManifestInfo::default());

@@ -88,6 +88,7 @@ add_library(nexus_inference_runtime SHARED
 set_target_properties(nexus_inference_runtime PROPERTIES
   OUTPUT_NAME keryx-llama CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(nexus_inference_runtime PRIVATE
+  "${NEXUS_SOURCE}/include"
   "${nexus_llama_SOURCE_DIR}/include" "${nexus_llama_SOURCE_DIR}/src"
   "${nexus_llama_SOURCE_DIR}/ggml/include" "${nexus_llama_SOURCE_DIR}/common")
 target_link_libraries(nexus_inference_runtime PRIVATE llama ggml-cuda CUDA::cudart CUDA::cublas CUDA::cublasLt)

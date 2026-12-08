@@ -96,6 +96,7 @@ private:
   const ReadOnlyGguf &gguf_;
   std::filesystem::path tree_;
   std::unique_ptr<platform::ReadOnlyFile> tree_file_;
+  unsigned checkpoint_interval_{};
   std::uint32_t total_levels_{};
   std::vector<Checkpoint> checkpoints_;
   std::vector<std::vector<consensus::Hash>> upper_levels_;

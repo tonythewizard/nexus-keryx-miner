@@ -108,6 +108,7 @@ impl Runtime {
 fn build_walk(engine: &LlamaEngine, gguf: &str) -> Result<Walk, String> {
     let layout = CanonicalLayout::open(gguf)?;
     let shared = device::shared_device()?;
+    let require_shared = std::env::var("NEXUS_VK_REQUIRE_SHARED").as_deref() == Ok("1");
     log::info!(
         "PoM: {} (vendor {:#06x}, {:?}); llama.cpp enabled matrix cores: {}, integer dot: {}",
         shared.name,
@@ -135,8 +136,11 @@ fn build_walk(engine: &LlamaEngine, gguf: &str) -> Result<Walk, String> {
                 );
                 return Ok(Walk::Shared(walk));
             }
+            Err(e) if require_shared => return Err(format!("shared Vulkan model failed its PoM byte gate: {e}")),
             Err(e) => log::warn!("PoM: walk over llama.cpp's weights refused ({e}); loading a dedicated copy"),
         }
+    } else if require_shared {
+        return Err("this Vulkan runtime needs accelerated integer dot for shared PoM; a scalar shared walk is unavailable for this device".into());
     } else {
         log::warn!("PoM: llama.cpp's device has no accelerated integer dot product; loading a dedicated copy");
     }

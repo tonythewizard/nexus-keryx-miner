@@ -5,11 +5,11 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = "https://github.com/Keryx-Labs/keryx-node.git"
-COMMIT = "16d1864d835ab4c8359bb23a354351c12088b478"
+COMMIT = "feeeaad8313c4947d9e8b72f1b1dd3414532af57"
 
 
 def main():
-    destination = ROOT / "_deps/keryx-node-16d1864d835a"
+    destination = ROOT / "_deps/keryx-node-feeeaad8313c"
     if destination.exists():
         head = subprocess.check_output(["git", "-C", str(destination), "rev-parse", "HEAD"], text=True).strip()
         dirty = subprocess.check_output(["git", "-C", str(destination), "status", "--porcelain"], text=True)

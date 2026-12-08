@@ -93,3 +93,9 @@ instantiation workaround in `tools/cmake/grpc_msvc.py`, adapted from PetrSilar's
 report in [grpc/grpc#41970](https://github.com/grpc/grpc/issues/41970).
 The dependency remains supplied by the pinned vcpkg port with its original
 notices. No gRPC protocol or runtime logic is changed by this workaround.
+
+The bridge's compressed-attention wire codec is from keryx-node
+`feeeaad8313c4947d9e8b72f1b1dd3414532af57` under the retained ISC notice.
+The H18 Tier 0 trace assets are from official miner v0.6.4
+`d1cf8b5d463a033d447b6ea3c458392801e80067`. Their decoded sizes and SHA-256
+hashes are recorded in `tools/source-assets.json`.

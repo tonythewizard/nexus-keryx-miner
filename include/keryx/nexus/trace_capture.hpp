@@ -3,12 +3,18 @@
 #include <cstdint>
 #include <span>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace keryx::nexus::opoi {
+class TraceContextOverflow : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
+
 struct TracePrefix {
   std::span<const std::int32_t> tokens;
   std::uint32_t head_tokens{};
@@ -21,6 +27,13 @@ struct TracedGeneration {
   std::vector<std::uint32_t> ubatch;
   std::vector<std::array<std::uint8_t, 32>> leaves;
   std::optional<std::vector<std::array<std::uint8_t,32>>> sequence_roots;
+};
+
+struct KevDecisionTrace {
+  TracedGeneration prompt;
+  std::vector<std::uint32_t> positions;
+  std::vector<std::array<float, 512>> head_rows;
+  std::vector<std::uint8_t> answer;
 };
 
 using SequenceLayer = std::array<std::uint32_t, 5>; // layer, kind, slot, heads, head_dim
@@ -56,6 +69,8 @@ struct TraceApi {
 
   int (*clear_allocation_error)(){};
   int (*memory_info)(std::size_t *,std::size_t *){};
+  int (*decision_rows)(void *, std::uint32_t *, int, float *, std::size_t, int *){};
+  int (*tokenize)(void *, const char *, int, int, std::int32_t *, int){};
 };
 class TraceCapture final {
 public:
@@ -67,6 +82,8 @@ public:
   std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> replay(
       const TracedGeneration &capture, std::uint32_t position, std::uint32_t leaf_x, std::uint32_t leaf_y);
   TracedGeneration trace_tokens(std::span<const std::int32_t> tokens);
+  KevDecisionTrace trace_kev(std::span<const std::int32_t> tokens, std::size_t options);
+  KevDecisionTrace trace_kev_plan(std::span<const std::uint8_t> plan);
   std::vector<std::vector<std::uint8_t>> replay_multi(const TracedGeneration &capture,
       std::span<const std::pair<std::uint32_t,std::uint32_t>> captures,std::uint32_t slot_bytes);
   std::uint32_t configure_sequence(std::span<const SequenceLayer> layers,std::uint32_t n_attn,

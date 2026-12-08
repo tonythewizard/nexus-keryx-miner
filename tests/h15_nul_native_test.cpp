@@ -70,12 +70,12 @@ int main(int argc, char **argv) {
     }
     unsigned pool_inferences = 0;
     const auto infer = [&](std::string_view input, std::uint32_t tokens,
-                           const auto &hash) {
+                           const auto &hash, std::uint32_t prompt_len) {
       if (input != prompt)
         throw std::runtime_error("pool prompt bytes changed");
       ++pool_inferences;
       ai::PoolAiService::Capture result;
-      result.answer = client.infer(input, tokens, hash);
+      result.answer = client.infer(input, tokens, hash, prompt_len);
       result.record = client.export_pool_capture();
       return result;
     };
