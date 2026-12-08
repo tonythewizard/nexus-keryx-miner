@@ -1,21 +1,130 @@
 #include "keryx/nexus/opoi.hpp"
+#include "keryx/nexus/ai_service.hpp"
 #include "keryx/nexus/consensus/resident_route.hpp"
 #include "keryx/nexus/consensus/cuda_resident.hpp"
 #include "keryx/nexus/developer_config.hpp"
 #include "keryx/nexus/pom_vram_admission.hpp"
 #include "keryx/nexus/rust_proof_verifier.hpp"
 #include "keryx/nexus/proof_artifact_buffers.hpp"
+#include <charconv>
+#include <chrono>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+namespace {
+constexpr auto usage =
+    "usage: resident-layout-probe RUNTIME MODEL [--search [TREE META ORACLE] | "
+    "--bench-h18 [BATCH [WARMUP [ITERS]]]] (benchmark defaults: 7680 20 120)";
+
+std::uint64_t benchmark_count(const char *arg) {
+  const std::string_view value(arg);
+  std::uint64_t count{};
+  const auto end = value.data() + value.size();
+  const auto [ptr, error] = std::from_chars(value.data(), end, count);
+  if (error != std::errc{} || ptr != end)
+    throw std::invalid_argument("benchmark counts must be unsigned integers");
+  return count;
+}
+
+double process_cpu_seconds() {
+#ifdef _WIN32
+  FILETIME created{}, exited{}, kernel{}, user{};
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+    throw std::runtime_error("cannot read process CPU time");
+  const auto ticks = [](FILETIME t) {
+    return (std::uint64_t{t.dwHighDateTime} << 32) | t.dwLowDateTime;
+  };
+  return (ticks(kernel) + ticks(user)) * 1e-7;
+#else
+  timespec cpu{};
+  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) != 0)
+    throw std::runtime_error("cannot read process CPU time");
+  return cpu.tv_sec + cpu.tv_nsec * 1e-9;
+#endif
+}
+
+void benchmark_h18(const char *model_path, const keryx::nexus::opoi::StockLlamaRuntime &runtime,
+                   const std::vector<keryx::nexus::opoi::ResidentTensor> &tensors,
+                   std::uint64_t batch, std::uint64_t warmup, std::uint64_t iters) {
+  using namespace keryx::nexus;
+  using namespace keryx::nexus::consensus;
+  using Clock = std::chrono::steady_clock;
+  constexpr auto daa = h18_activation_daa;
+  constexpr std::uint64_t timestamp = 1700000123;
+  const auto anchor = official_tier_anchor(daa, 0);
+  const model::ReadOnlyGguf gguf(model_path);
+  if (gguf.chunk_count() != anchor.chunks)
+    throw std::runtime_error("H18 Kev-4B model chunk mismatch");
+  CudaResidentSearch search(primary_gpu_uuid(), gguf, tensors, runtime.canonical_weights());
+  const auto pad = official_v5_pad(0, ai::kev_4b_model_id, anchor.root, daa);
+  const auto pad_start = Clock::now();
+  if (!search.prepare_v5(pad))
+    throw std::runtime_error("offline H18 pad admission failed");
+  const auto pad_fill_ms = std::chrono::duration<double, std::milli>(Clock::now() - pad_start).count();
+
+  Hash pph{};
+  pph.fill(42);
+  const Hash target{};
+  const auto run_batch = [&](std::uint64_t index) {
+    const auto result = search.run(pph, timestamp, daa, target, index * batch, batch);
+    if (result.completed != batch || result.winner)
+      throw std::runtime_error("unexpected offline H18 batch result");
+    return result.kernel_ms;
+  };
+  for (std::uint64_t i = 0; i < warmup; ++i)
+    run_batch(i);
+
+  double kernel_ms = 0;
+  const auto wall_start = Clock::now();
+  const auto cpu_start = process_cpu_seconds();
+  for (std::uint64_t i = 0; i < iters; ++i)
+    kernel_ms += run_batch(warmup + i);
+  const auto cpu_seconds = process_cpu_seconds() - cpu_start;
+  const auto wall_seconds = std::chrono::duration<double>(Clock::now() - wall_start).count();
+  const auto completed = batch * iters;
+  std::cout << "OFFLINE_H18_BENCHMARK daa=" << daa << " batch=" << batch
+            << " warmup=" << warmup << " iters=" << iters << " completed=" << completed
+            << " pad_fill_ms=" << pad_fill_ms << " wall_ms=" << wall_seconds * 1000
+            << " avg_kernel_ms=" << kernel_ms / iters << " nonces_per_sec=" << completed / wall_seconds
+            << " cpu_pct=" << 100 * cpu_seconds / wall_seconds << " submission=DISABLED\n";
+}
+}  // namespace
+
 // Manual GPU diagnostic only: invoke under the exclusive test device lease.
 // Loads and hashes the official model, never submits a job or calls a node.
 int main(int argc,char **argv) {
   try {
-    if(argc!=3 && argc!=4 && argc!=7)throw std::invalid_argument("usage: resident-layout-probe RUNTIME MODEL [--search [TREE META ORACLE]]");
-    keryx::nexus::opoi::StockLlamaRuntime runtime(argv[1],argv[2]);
+    const bool benchmark = argc >= 4 && std::string_view(argv[3]) == "--bench-h18";
+    if (benchmark ? argc > 7 : argc != 3 && argc != 4 && argc != 7)
+      throw std::invalid_argument(usage);
+    std::uint64_t batch = 7680, warmup = 20, iters = 120;
+    if (benchmark) {
+      if (argc >= 5) batch = benchmark_count(argv[4]);
+      if (argc >= 6) warmup = benchmark_count(argv[5]);
+      if (argc >= 7) iters = benchmark_count(argv[6]);
+      if (batch == 0 || batch > 18432 || iters == 0)
+        throw std::invalid_argument("benchmark requires batch in [1, 18432] and positive iters");
+      const auto max_batches = (std::numeric_limits<std::uint64_t>::max)() / batch;
+      if (iters > max_batches || warmup > max_batches - iters)
+        throw std::invalid_argument("benchmark nonce range would overflow");
+    }
+    keryx::nexus::opoi::StockLlamaRuntime runtime(
+        argv[1], argv[2],
+        benchmark ? keryx::nexus::opoi::StockLlamaModel::kev4b : keryx::nexus::opoi::StockLlamaModel::qwen35);
     runtime.use_task_context();
     const auto tensors=runtime.resident_tensors();
+    if (benchmark) {
+      benchmark_h18(argv[2], runtime, tensors, batch, warmup, iters);
+      return 0;
+    }
     std::vector<std::uint64_t> bases,prefix{0};
     std::uint64_t host_bytes=0;
     for(const auto &t:tensors) {

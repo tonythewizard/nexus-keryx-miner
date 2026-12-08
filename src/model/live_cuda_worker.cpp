@@ -1197,7 +1197,7 @@ int main(int argc,char **argv) {
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
     std::unique_ptr<PrimaryVulkanWorkload> primary_vulkan_workload;
     if(primary_vulkan)primary_vulkan_workload=std::make_unique<PrimaryVulkanWorkload>(std::string(gpu_uuid),
-        primary_vulkan_config->module,primary_vulkan_config->sha256,gpu_work,gguf,merkle,rust_verifier,pay,extra);
+        primary_vulkan_config->module,primary_vulkan_config->sha256,gpu_work,gguf,*merkle_owner,rust_verifier,pay,extra);
 #endif
     std::atomic_uint64_t cuda_engine_initializations{0};
     std::atomic_bool startup_backfill_done{false}, startup_backfill_complete{false}, ingress_failed{false};
@@ -2126,6 +2126,20 @@ int main(int argc,char **argv) {
     std::uint64_t last_pool_nonce_fixed=0;
     std::uint64_t last_pool_nonce_mask=0;
     std::optional<stratum::StratumPoolJob> cached_pool_job;
+    // This worker runs one transport with fixed model and tree owners.
+    std::shared_ptr<const WalkModelSnapshot> cached_walk_model;
+    const auto model_for_job = [&](std::uint64_t generation, const Header &header) {
+      if (!cached_walk_model || cached_walk_model->generation != generation ||
+          cached_walk_model->daa != header.daa_score || cached_walk_model->tier != header.pom_tier) {
+        cached_walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
+            active_model, active_root, gguf.chunk_count(), header.pom_tier,
+            header.daa_score >= pom_v5_activation_daa
+                ? official_v5_pad(header.pom_tier, active_model, active_root, header.daa_score)
+                : V5PadSpec{},
+            header.daa_score, generation, gguf_owner, merkle_owner});
+      }
+      return cached_walk_model;
+    };
     std::string current_telemetry_gpu_activity;
     // This worker's admitted catalog is tier 0. Higher tiers must not enter it
     // until their model/tree/runtime and service routes are independently qualified.
@@ -2261,11 +2275,10 @@ int main(int argc,char **argv) {
                                     stratum_client->current_generation() != last_pool_generation;
         if (need_fetch_job) {
           const auto wait_start_ns = monotonic_ns();
-          auto maybe_pool_job = stratum_client->current_job();
-          if (!maybe_pool_job) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            maybe_pool_job = stratum_client->current_job();
-          }
+          // Periodically revisit worker-wide lifecycle and local AI conditions.
+          auto maybe_pool_job = stratum_client->wait_for_job(
+              pool_nonce_exhausted ? std::optional{last_pool_generation} : std::nullopt,
+              std::chrono::milliseconds(100));
           telemetry.record_template_wait(monotonic_ns() - wait_start_ns);
           if (!maybe_pool_job) {
             if (current_telemetry_gpu_activity != "WAITING_TEMPLATE") {
@@ -2364,12 +2377,9 @@ int main(int argc,char **argv) {
           if(!batch_count) {
             if(!pool_nonce_exhausted) std::cout<<"NONCE_RANGE_EXHAUSTED backend=CUDA action=WAIT_NEW_JOB\n"<<std::flush;
             pool_nonce_exhausted=true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));continue;
+            continue;
           }
-          const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
-              active_model, active_root, gguf.chunk_count(), header.pom_tier,
-              v5 ? official_v5_pad(header.pom_tier, active_model, active_root, header.daa_score) : V5PadSpec{},
-              header.daa_score, pool_job.generation, gguf_owner, merkle_owner});
+          const auto walk_model = model_for_job(pool_job.generation, header);
           ResidentSearchResult search;
           if (current_telemetry_gpu_activity != "CUDA_RESIDENT_SEARCH") {
             telemetry.set_gpu_activity("CUDA_RESIDENT_SEARCH");
@@ -2783,10 +2793,7 @@ int main(int argc,char **argv) {
         }
 #endif
         const std::uint64_t batch_count=nonce_limit==0?resident_batch_size:std::min<std::uint64_t>(256,nonce_limit-completed);
-        const auto walk_model = std::make_shared<const WalkModelSnapshot>(WalkModelSnapshot{
-            active_model, active_root, gguf.chunk_count(), header.pom_tier,
-            v5 ? official_v5_pad(header.pom_tier, active_model, active_root, header.daa_score) : V5PadSpec{},
-            header.daa_score, job.generation, gguf_owner, merkle_owner});
+        const auto walk_model = model_for_job(job.generation, header);
         ResidentSearchResult search;
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
         auto ticket=gpu_work.reserve(MiningLane::Nvidia,job,pph,static_cast<std::uint32_t>(batch_count));
@@ -2844,12 +2851,15 @@ int main(int argc,char **argv) {
         telemetry.record_search_host(preparation_end_ns-preparation_start_ns,refresh_end_ns-preparation_end_ns);
         nonce_cursor+=search.completed;
         telemetry.record_cuda_times(search.kernel_ms,0,0,search.kernel_ms);
-        if(!live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)||(stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch))||(!search.winner.has_value()&&(!job.lease.valid()||!queue.wait_refresh_resolved(job.generation)))){
+        const bool expected_winner=search.winner.has_value();
+        const bool defer_eligibility=v5&&expected_winner;
+        if(!live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)||
+           stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch)||
+           (!expected_winner&&(!job.lease.valid()||!queue.wait_refresh_resolved(job.generation)))){
           telemetry.work_stale(search.completed);continue;
         }
-        telemetry.eligible_attempts(search.completed);
+        if(!defer_eligibility)telemetry.eligible_attempts(search.completed);
         completed+=search.completed;
-        const bool expected_winner=search.winner.has_value();
         // One real-template witness per session verifies the complete live Rust path.
         // It is not a target win and cannot reach SubmitBlock unless the real target is met.
         if(!expected_winner&&startup_parity_verified)continue;
@@ -2936,6 +2946,25 @@ int main(int argc,char **argv) {
           }
           startup_parity_verified=true;
           telemetry.proof_completed();telemetry.proof_rust_verified();
+          const auto fresh = [&, lease=job.lease, generation=job.generation,
+                              pom_epoch, primary_selection_token] {
+            return lease.valid() && lease.generation()==generation &&
+                   !stop.load() && !pom_lifecycle.cancel_pom(pom_epoch) &&
+                   live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token) &&
+                   queue.submission_allowed(generation);
+          };
+          const bool proof_is_fresh = fresh();
+          if(proof_is_fresh)telemetry.proof_fresh(false);
+          else {
+            telemetry.proof_stale();
+            if(target_met)
+              std::cout<<"LIVE_H15_STALE_WINNER_VERIFIED generation="<<job.generation<<" nonce="<<winning_nonce
+                       <<" rust=PASS target_satisfied=true submit=DISABLED proof_preserved=true\n"<<std::flush;
+          }
+          if(defer_eligibility) {
+            if(proof_is_fresh)telemetry.eligible_attempts(search.completed);
+            else telemetry.work_stale(search.completed);
+          }
           release_verified_nonwinner_artifacts(paths,true,target_met);
           std::cout<<"LIVE_H15_CUDA_NONCE=PASS nonce="<<winning_nonce
                    <<" states=257 offsets=256 rust=PASS verification_policy=STRICT_RUST_PRE_SUBMIT target_satisfied="
@@ -2944,18 +2973,22 @@ int main(int argc,char **argv) {
             telemetry.target_satisfied();
             // Bounded backpressure: never create an unbounded submit queue.
             if(pending_h15_submit.valid())pending_h15_submit.get();
-            if(submit_enabled&&!proof_audit_failed.load(std::memory_order_acquire)&&job.lease.valid()&&job.lease.generation()==job.generation&&!(stop.load()||pom_lifecycle.cancel_pom(pom_epoch))&&ai_requests.size()==0&&!gpu_ownership.opoi_pending()&&live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)){
+            const auto cancelled = [&, fresh] {
+              return !fresh() || proof_audit_failed.load(std::memory_order_acquire) ||
+                     ai_requests.size()!=0 || gpu_ownership.opoi_pending();
+            };
+            if(submit_enabled && proof_is_fresh && !cancelled()){
               network::VerifiedSubmission verified;
               verified.job_id=hex(response_digest.data(),response_digest.size());verified.generation=job.generation;verified.nonce=winning_nonce;
               verified.pom_verified=verified.model_verified=verified.merkle_verified=verified.header_seed_verified=verified.target_satisfied=verified.job_fresh=verified.generation_matches=verified.miner_configured=true;
               const std::string bytes(reinterpret_cast<const char*>(wire.data()),wire.size());
               network::PomWinner winner{std::move(verified),header.daa_score,final,header.pom_tier,bytes,walk_model};
               pending_h15_submit=std::async(std::launch::async,
-                [&,pom_epoch,block_copy=block,winner=std::move(winner),pay_copy=job.fields.pay_address,
-                   extra_copy=job.fields.extra_data,lease=job.lease,winning_nonce] {
+                [&,cancelled,block_copy=block,winner=std::move(winner),pay_copy=job.fields.pay_address,
+                   extra_copy=job.fields.extra_data,winning_nonce] {
               try {
-                if((stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||proof_audit_failed.load(std::memory_order_acquire)||gpu_ownership.opoi_pending())return;
-                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,true,std::chrono::seconds(5),[&]{return !lease.valid()||(stop.load()||pom_lifecycle.cancel_pom(pom_epoch))||proof_audit_failed.load(std::memory_order_acquire)||gpu_ownership.opoi_pending();});
+                if(cancelled())return;
+                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,true,std::chrono::seconds(5),cancelled);
                 std::osyncstream(std::cout)<<"LIVE_H15_SUBMIT_RESULT state="<<network::submission_state_name(result.state)<<" hash="<<result.block_hash<<"\n"<<std::flush;
                 const auto timing_value=[](const std::optional<double> &v){return v?std::to_string(*v):std::string("null");};
                 std::osyncstream(std::cout)<<"{\"event\":\"POM_SUBMISSION_TIMING\",\"clock\":\"steady_monotonic\",\"hash\":\""<<result.block_hash

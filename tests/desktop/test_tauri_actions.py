@@ -68,6 +68,32 @@ class DesktopActionTests(unittest.TestCase):
     def test_offline_mode_rejects_compute_activation(self):
         with self.assertRaises(ValueError):actions.action('gpu_mode','mining')
 
+    def test_presentation_cache_reuses_unchanged_view_and_frame(self):
+        import nexus_dashboard
+        import nexus_web_mirror
+        model = nexus_dashboard.DashboardModel()
+        cache = nexus_web_mirror.PresentationCache()
+        values = copy.deepcopy(preferences.DEFAULTS)
+        with patch.object(nexus_web_mirror.dashboard, 'host_memory', return_value={}), \
+                patch.object(nexus_web_mirror, 'snapshot_for_model', wraps=nexus_web_mirror.snapshot_for_model) as render:
+            cache.publish(model, 'UNKNOWN')
+            first = cache.snapshot(4, 'ALL', 46, values, None)
+            old_view = cache.view
+            cache.publish(model, 'UNKNOWN')
+            self.assertIs(cache.view, old_view)
+            self.assertIs(cache.snapshot(4, 'ALL', 46, values, None), first)
+            self.assertEqual(render.call_count, 1)
+            model.ingest({'event': 'JOB_TEST'})
+            cache.publish(model, 'UNKNOWN')
+            self.assertEqual(len(old_view.events), 0)
+            self.assertIsNot(cache.snapshot(4, 'ALL', 46, values, None), first)
+            self.assertEqual(render.call_count, 2)
+            model.wallet['authorization'] = 'AUTHORIZED'
+            cache.publish(model, 'UNKNOWN')
+            self.assertEqual(cache.view.wallet['authorization'], 'AUTHORIZED')
+            cache.snapshot(4, 'ALL', 32, values, None)
+            self.assertEqual(render.call_count, 3)
+
     def test_all_nine_pages_preserve_presenter_rows(self):
         import nexus_dashboard
         import nexus_tauri_bridge

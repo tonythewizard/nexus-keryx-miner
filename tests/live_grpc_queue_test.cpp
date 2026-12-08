@@ -6,6 +6,8 @@
 #include <grpcpp/grpcpp.h>
 
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <condition_variable>
 #include <cstdint>
 #include <iostream>
@@ -70,6 +72,15 @@ public:
           }
           break;
         }
+        case protowire::KaspadRequest::kGetBlockRequest: {
+          {
+            std::lock_guard lock(mutex_);
+            template_first_ = mining_template_requests > (chain_notices_ ? 2U : 3U);
+          }
+          changed_.notify_all();
+          response.mutable_getblockresponse();
+          break;
+        }
         case protowire::KaspadRequest::kNotifyNewBlockTemplateRequest:
           response.mutable_notifynewblocktemplateresponse();
           break;
@@ -101,8 +112,13 @@ public:
         changed_.wait(lock, [&] { return release_real_change_; });
         lock.unlock();
         protowire::KaspadResponse notification;
-        if(chain_notices_)notification.mutable_virtualchainchangednotification()->add_removedchainblockhashes(std::string(64,'1'));
-        else notification.mutable_newblocktemplatenotification();
+        if (chain_notices_) {
+          auto *chain = notification.mutable_virtualchainchangednotification();
+          chain->add_removedchainblockhashes(std::string(64, '1'));
+          chain->add_addedchainblockhashes(std::string(64, '2'));
+        } else {
+          notification.mutable_blockaddednotification()->mutable_block()->mutable_verbosedata()->set_hash(std::string(64, '2'));
+        }
         if (!stream->Write(notification)) break;
       }
       request.Clear();
@@ -122,7 +138,14 @@ public:
     release_real_change_ = true;
     changed_.notify_all();
   }
+  bool template_requested_before_block_fetch() {
+    std::unique_lock lock(mutex_);
+    return changed_.wait_for(lock, std::chrono::seconds(2), [&] {
+      return template_first_.has_value();
+    }) && *template_first_;
+  }
 private:
+  std::optional<bool> template_first_;
   bool chain_notices_;
   std::mutex mutex_;
   std::condition_variable changed_;
@@ -174,10 +197,13 @@ int main() {
       throw std::runtime_error("changed templates unexpectedly have identical full response bytes");
     if (!service.inference_result_seen.load(std::memory_order_acquire))
       throw std::runtime_error("OPoI fixture request was not answered through official gRPC field");
+    const bool template_first = service.template_requested_before_block_fetch();
     stop.store(true, std::memory_order_release);
     client.join();
     queue.close();
     server->Shutdown();
+    if (!template_first)
+      throw std::runtime_error("ancillary GetBlock preceded template refresh or was skipped");
     if (result.load(std::memory_order_acquire) != 0)
       throw std::runtime_error("cooperative gRPC client shutdown failed");
     std::cout << "LIVE_GRPC_QUEUE=PASS duplicate_notifications_coalesced=2 identical_snapshot_generation_stable=true verbose_data_ignored=true real_change_generation=2 stale_lease_cancelled=true opoi_mock_wire=PASS disk_handoff=false cooperative_stop=true\n";

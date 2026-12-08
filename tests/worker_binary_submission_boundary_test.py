@@ -6,14 +6,15 @@ import os
 import subprocess
 import sys
 
-GPU_UUID = "GPU-00000000-0000-0000-0000-000000000000"
+# Synthetic identity for argument validation. No fixture reaches GPU initialization.
+GPU_UUID = "GPU-" + "-".join("1" * size for size in (8, 4, 4, 4, 12))
 
 
 def run(binary: str, mode: str, flag: str, ai_flag: str, claim_flag=None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env.update({
         "CUDA_VISIBLE_DEVICES": GPU_UUID,
-        "NEXUS_CUDA_DEVICE_UUID": GPU_UUID,
+        "NEXUS_PRIMARY_GPU_UUID": GPU_UUID,
         "NEXUS_SUBMIT_ENABLED": "1",
         "NEXUS_SUBMIT_ENDPOINT": "grpcs://submit-override.invalid:443",
     })

@@ -437,7 +437,7 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
       if (!from_backfill) {
         std::cout << "AI_BLOCK_OBSERVED source=block_added"
                   << " daa=" << (block.has_header() ? block.header().daascore() : 0)
-                  << " tx_count=" << block.transactions_size() << " submit=DISABLED\n" << std::flush;
+                  << " tx_count=" << block.transactions_size() << '\n' << std::flush;
       }
       if (!ai_block_observer) return;
       try { ai_block_observer(block, from_backfill); }
@@ -642,7 +642,7 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
                     << " inference_challenge=" << (!job.fields.inference_challenge.empty() ? "present" : "absent")
                     << " response_bytes=" << job.fields.response_wire.size()
                     << " response_blake3=" << response_digest_hex
-                    << " lease=active submit=DISABLED\n" << std::flush;
+                    << " lease=" << (job.generation == 0 ? "inactive" : "active") << '\n' << std::flush;
           backoff_ms = 250;
           if (max_templates != 0 && templates_this_run >= max_templates) break;
         } else if (response.has_newblocktemplatenotification()) {
@@ -670,6 +670,19 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
             response.Clear();continue;
           }
           ++notification_epoch;
+          if (live_queue) {
+            if(chain_changed) {
+              live_queue->invalidate_for_virtual_chain_change();
+              std::cout << "JOB_INVALIDATED source=virtual_chain_changed reason=selected_parent_chain_changed lease_invalidated=true\n" << std::flush;
+            } else {
+              (void)live_queue->begin_refresh();
+              std::cout<<"JOB_REFRESH_PENDING source=empty_chain_notification lease_invalidated=false\n"<<std::flush;
+            }
+          } else {
+            pipeline.invalidate();
+          }
+          if (template_pending) obsolete_response = true;
+          else if (!network.empty()) request_template();
           if (ai_removed_chain_observer && chain_notice.removedchainblockhashes_size() > 0) {
             std::vector<std::string> removed;
             removed.reserve(static_cast<std::size_t>(chain_notice.removedchainblockhashes_size()));
@@ -683,17 +696,6 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
               }
             }
           }
-          if (live_queue) {
-            if(chain_changed) {
-              live_queue->invalidate_for_virtual_chain_change();
-              std::cout << "JOB_INVALIDATED source=virtual_chain_changed reason=selected_parent_chain_changed lease_invalidated=true\n" << std::flush;
-            } else {
-              (void)live_queue->begin_refresh();
-              std::cout<<"JOB_REFRESH_PENDING source=empty_chain_notification lease_invalidated=false\n"<<std::flush;
-            }
-          } else {
-            pipeline.invalidate();
-          }
           for (const auto &hash : chain_notice.addedchainblockhashes()) {
             if (hash.empty()) continue;
             const auto id = next_id++;
@@ -701,11 +703,20 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
             block_fetches.emplace(id, false);
             std::cout << "ESCROW_CHAIN_GETBLOCK_SENT id=" << id << "\n" << std::flush;
           }
-          if (template_pending) obsolete_response = true;
-          else if (!network.empty()) request_template();
         } else if (response.has_blockaddednotification()) {
           chain_notices.clear();
           ++notification_epoch;
+          if (live_queue) {
+            const bool first = live_queue->begin_refresh();
+            std::cout << "JOB_REFRESH_PENDING source=block_added coalesced="
+                      << (first ? "false" : "true")
+                      << " generation=" << live_queue->current_generation().value_or(0)
+                      << " lease_invalidated=false\n" << std::flush;
+          } else {
+            pipeline.invalidate();
+          }
+          if (template_pending) obsolete_response = true;
+          else if (!network.empty()) request_template();
           const auto &added = response.blockaddednotification();
           if (added.has_block()) {
             const auto &added_block = added.block();
@@ -719,17 +730,6 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
             }
           }
           pump_backfill();
-          if (live_queue) {
-            const bool first = live_queue->begin_refresh();
-            std::cout << "JOB_REFRESH_PENDING source=block_added coalesced="
-                      << (first ? "false" : "true")
-                      << " generation=" << live_queue->current_generation().value_or(0)
-                      << " lease_invalidated=false\n" << std::flush;
-          } else {
-            pipeline.invalidate();
-          }
-          if (template_pending) obsolete_response = true;
-          else if (!network.empty()) request_template();
         } else if (response.has_getblockresponse()) {
           const auto id = response.id();
           const auto pending = block_fetches.find(id);
