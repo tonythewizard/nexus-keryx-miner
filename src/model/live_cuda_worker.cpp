@@ -546,6 +546,36 @@ void request_worker_stop(std::atomic_bool &stop, GpuPreemptionCoordinator &gpu,
     queue.close();
 }
 
+void observe_task_context_vram(opoi::StockLlamaRuntime &runtime, std::string_view gpu_uuid) {
+  runtime.set_task_context_observer([uuid = std::string(gpu_uuid),
+      before = std::optional<CudaMemoryInfo>{}, before_tokens = std::uint32_t{}]
+      (bool starting, std::uint32_t tokens) mutable {
+    const auto sample = cuda_pom_memory_info(uuid);
+    if (starting) {
+      before = sample;
+      before_tokens = tokens;
+      return;
+    }
+
+    std::osyncstream out(std::cout);
+    out << "POM_TASK_CONTEXT_VRAM gpu_uuid=" << uuid
+        << " requested_tokens=64 before_tokens=" << before_tokens << " after_tokens=" << tokens;
+    if (before) out << " before_free_bytes=" << before->free_bytes
+                    << " before_total_bytes=" << before->total_bytes;
+    if (sample) out << " after_free_bytes=" << sample->free_bytes
+                    << " after_total_bytes=" << sample->total_bytes;
+    if (before && sample) {
+      const bool decreased = sample->free_bytes < before->free_bytes;
+      const auto delta = decreased ? before->free_bytes - sample->free_bytes
+                                   : sample->free_bytes - before->free_bytes;
+      const char *sign = decreased ? "-" : "";
+      out << " delta_free_bytes=" << sign << delta
+          << " delta_free_mib=" << sign << (static_cast<double>(delta) / (1024 * 1024));
+    }
+    out << " measurement=" << (before && sample ? "COMPLETE" : "UNAVAILABLE") << '\n' << std::flush;
+  });
+}
+
 Hash trace_stratum_window_task_root(opoi::StockLlamaRuntime &runtime,
     std::uint8_t tier, const Hash &window_seed) {
   if (runtime.abi_version() != 8 && runtime.abi_version() != 9)
@@ -848,11 +878,13 @@ int main(int argc,char **argv) {
                        : "GGUF structure, tier model ID, sidecar checksum, chunk count and official Merkle root verified; stock loader also checks full-file SHA-256");
 
     std::unique_ptr<opoi::StockLlamaRuntime> shared_runtime;
-    if (!primary_vulkan && (primary_pom_enabled || !vulkan_ai_config))
+    if (!primary_vulkan && (primary_pom_enabled || !vulkan_ai_config)) {
       shared_runtime=initialize_inference(startup,model_path,!vulkan_ai_config,is_kev_model,&rust_verifier);
-    else
+      observe_task_context_vram(*shared_runtime, gpu_uuid);
+    } else {
       startup.record("CUDA_ENGINE_READY", StartupResult::Pass,
           "selected Vulkan workflow: no CUDA model/context created; Vulkan inference must pass real self-test next");
+    }
 #ifdef NEXUS_ENABLE_SECONDARY_VULKAN
     std::unique_ptr<SecondaryDeviceLease> secondary_device_lease;
     std::unique_ptr<SecondaryDeviceLease> primary_vulkan_lease;
@@ -1986,6 +2018,7 @@ int main(int argc,char **argv) {
              <<(submit_enabled?"ENABLED":"DISABLED")
              <<" ai_response="<<(ai_responses_enabled?"ENABLED":"DISABLED")
              <<" escrow_claims="<<(escrow_claims_enabled?"ENABLED":"DISABLED")<<"\n"<<std::flush;
+    if (primary_pom_enabled && !primary_vulkan) telemetry.await_pom_admission();
     telemetry.set_state("ACTIVE", "IDLE", "", submit_enabled ? "ARMED" : "DISABLED");
     h15_service_initialized.store((bool(h15_audits)&&h15_audits->ready())||(pool_mode&&native_h15_route));
 
@@ -2212,29 +2245,55 @@ int main(int argc,char **argv) {
       }
       return cached_walk_model;
     };
-    std::string current_telemetry_gpu_activity;
     // This worker's admitted catalog is tier 0. Higher tiers must not enter it
     // until their model/tree/runtime and service routes are independently qualified.
     const auto admitted_model=hex(active_model.data(),active_model.size());
     PomTierPolicy tier_policy({{admitted_model,0,true,true}});
     tier_policy.bind(gpu_uuid,admitted_model,ai_current_daa.load());
     PomAdmissionBackoff pom_admission;
+    bool tier_unassigned_reported = false;
+    using AdmissionEvidence = NativePomTelemetry::PomAdmissionEvidence;
+    const auto confirm_pom = [&](bool v5, AdmissionEvidence evidence) {
+      if (!telemetry.confirm_pom_admission(v5, evidence)) return;
+      pom_admission.recovered();
+      std::osyncstream(std::cout) << "POM_ADMISSION state=READY budget=ADMITTED gpu_uuid=" << gpu_uuid
+          << " verification=" << (evidence == AdmissionEvidence::ProofVerified ? "PASS" : "NOT_REQUIRED")
+          << " ai_service=RETAINED\n" << std::flush;
+    };
+    const auto run_resident = [&](const char *activity, auto &&run) {
+      telemetry.set_gpu_activity(activity);
+      struct EndGpuActivity {
+        NativePomTelemetry &telemetry;
+        ~EndGpuActivity() { telemetry.set_gpu_activity("IDLE"); }
+      } end_activity{telemetry};
+      return run();
+    };
     const auto degrade_pom=[&](const PomVramAdmissionDenied &denied){
-          // prepare_v5's local RAII resources are already unwound. Drop only
-          // our PoM engine; ABI9 and its borrowed model/context are retained.
-          gpu_ownership.run_pom([&]{resident.reset();});
-          const auto backoff=pom_admission.deny(PomAdmissionBackoff::Clock::now());
-          if(denied.allocation_race) {
-            const auto downgraded=tier_policy.after_oom(gpu_uuid,ai_current_daa.load());
-            if(downgraded)throw std::logic_error("unqualified runtime tier switch");
-            if(stratum_client)stratum_client->set_pool_mining_available(false);
-            std::osyncstream(std::cout)<<"POM_TIER state=WITHDRAWN reason=no_smaller_qualified_downloaded_model effective_tier=0 ai_obligations=RETAINED auto_upgrade=false\n"<<std::flush;
-          }
-          const auto &b=denied.budget;
-          std::osyncstream(std::cout)<<"POM_ADMISSION state=DEGRADED_NO_VRAM pad_bytes="<<b.pad_bytes
-            <<" metadata_bytes="<<b.metadata_bytes<<" reserve_bytes="<<b.reserve_bytes<<" free_bytes="<<b.free_bytes
-            <<" allocation_race="<<denied.allocation_race<<" retry_ms="<<backoff<<" ai_service=RETAINED\n"<<std::flush;
-          telemetry.set_state("DEGRADED_NO_VRAM","IDLE","POM_VRAM_ADMISSION_DENIED",submit_enabled?"ARMED":"DISABLED");
+      telemetry.report_pom_admission_issue(denied.phase, gpu_uuid, denied.budget);
+      startup_parity_verified = false;
+      // Release the PoM engine under the same owner. The shared inference model stays live.
+      gpu_ownership.run_pom([&]{resident.reset();});
+      const bool cuda_oom = denied.phase == PomAdmissionPhase::CudaOom;
+      const auto retry_ms = cuda_oom ? 0 : pom_admission.deny(PomAdmissionBackoff::Clock::now());
+      const auto &b = denied.budget;
+      const auto observed_bytes = [](std::optional<std::uint64_t> bytes) {
+        return bytes ? std::to_string(*bytes) : "unknown";
+      };
+      std::osyncstream(std::cout) << "POM_ADMISSION state=DEGRADED_NO_VRAM phase=" << pom_admission_phase(denied.phase)
+          << " pause_reason=" << pom_admission_pause_reason(denied.phase) << " gpu_uuid=" << gpu_uuid
+          << " requested_bytes=" << b.requested_bytes() << " required_bytes=" << b.required_bytes()
+          << " pad_bytes=" << b.pad_bytes << " fold_bytes=" << b.fold_bytes
+          << " metadata_bytes=" << b.metadata_bytes << " trace_bytes=" << b.trace_bytes
+          << " other_bytes=" << b.other_bytes << " alignment_bytes=" << b.alignment_bytes
+          << " reserve_bytes=" << b.reserve_bytes << " free_bytes=" << observed_bytes(b.free_bytes)
+          << " deficit_bytes=" << observed_bytes(b.deficit_bytes())
+          << " allocation_race=" << cuda_oom << " retry_ms=" << retry_ms << " ai_service=RETAINED\n" << std::flush;
+      if (cuda_oom) {
+        const auto downgraded=tier_policy.after_oom(gpu_uuid,ai_current_daa.load());
+        if(downgraded)throw std::logic_error("unqualified runtime tier switch");
+        if(stratum_client)stratum_client->set_pool_mining_available(false);
+        std::osyncstream(std::cout)<<"POM_TIER state=WITHDRAWN reason=no_smaller_qualified_downloaded_model effective_tier=0 ai_obligations=RETAINED auto_upgrade=false\n"<<std::flush;
+      }
     };
     startup.record("MINING", StartupResult::Pass, "productive PoM admission enabled");
     if (!startup.mining_allowed())
@@ -2347,27 +2406,31 @@ int main(int argc,char **argv) {
         }
       }
       // All AI/recovery/chain work above remains live while only PoM is degraded.
-      if(!tier_policy.assignment(gpu_uuid) || !pom_admission.due(PomAdmissionBackoff::Clock::now())) {
-        telemetry.set_state("DEGRADED_NO_VRAM","IDLE","POM_VRAM_ADMISSION_DENIED",submit_enabled?"ARMED":"DISABLED");
+      const bool tier_assigned = tier_policy.assignment(gpu_uuid).has_value();
+      if (!tier_assigned && !tier_unassigned_reported) {
+        constexpr auto phase = PomAdmissionPhase::TierUnassigned;
+        telemetry.report_pom_admission_issue(phase, gpu_uuid);
+        std::osyncstream(std::cout) << "POM_ADMISSION state=" << pom_admission_mining_state(phase)
+            << " phase=" << pom_admission_phase(phase) << " pause_reason=" << pom_admission_pause_reason(phase)
+            << " gpu_uuid=" << gpu_uuid << " ai_service=RETAINED\n" << std::flush;
+        tier_unassigned_reported = true;
+      }
+      if (!tier_assigned || !pom_admission.due(PomAdmissionBackoff::Clock::now())) {
+        telemetry.set_gpu_activity("IDLE");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));continue;
       }
       if (pool_mode && stratum_client) {
         const bool need_fetch_job = !cached_pool_job || pool_nonce_exhausted ||
                                     stratum_client->current_generation() != last_pool_generation;
         if (need_fetch_job) {
+          telemetry.set_gpu_activity("WAITING_TEMPLATE");
           const auto wait_start_ns = monotonic_ns();
           // Periodically revisit worker-wide lifecycle and local AI conditions.
           auto maybe_pool_job = stratum_client->wait_for_job(
               pool_nonce_exhausted ? std::optional{last_pool_generation} : std::nullopt,
               std::chrono::milliseconds(100));
           telemetry.record_template_wait(monotonic_ns() - wait_start_ns);
-          if (!maybe_pool_job) {
-            if (current_telemetry_gpu_activity != "WAITING_TEMPLATE") {
-              telemetry.set_gpu_activity("WAITING_TEMPLATE");
-              current_telemetry_gpu_activity = "WAITING_TEMPLATE";
-            }
-            continue;
-          }
+          if (!maybe_pool_job) continue;
           cached_pool_job = std::move(maybe_pool_job);
         }
         auto &pool_job = *cached_pool_job;
@@ -2435,6 +2498,7 @@ int main(int argc,char **argv) {
           if (parity_v5 != v5) {
             startup_parity_verified = false;
             parity_v5 = v5;
+            if (v5) telemetry.await_pom_admission();
           }
           const auto &header = pool_job.header;
           const auto &pph = pool_job.pre_pow;
@@ -2452,10 +2516,7 @@ int main(int argc,char **argv) {
               resident.reset();
             });
             primary_selection_paused = true;
-            if (current_telemetry_gpu_activity != "POM_DISABLED_BY_SELECTION") {
-              telemetry.set_gpu_activity("POM_DISABLED_BY_SELECTION");
-              current_telemetry_gpu_activity = "POM_DISABLED_BY_SELECTION";
-            }
+            telemetry.set_gpu_activity("POM_DISABLED_BY_SELECTION");
             telemetry.set_state("PAUSED", "IDLE", "GPU_SELECTION", submit_enabled ? "ARMED" : "DISABLED");
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
@@ -2472,10 +2533,6 @@ int main(int argc,char **argv) {
           }
           const auto walk_model = model_for_job(pool_job.generation, header);
           ResidentSearchResult search;
-          if (current_telemetry_gpu_activity != "CUDA_RESIDENT_SEARCH") {
-            telemetry.set_gpu_activity("CUDA_RESIDENT_SEARCH");
-            current_telemetry_gpu_activity = "CUDA_RESIDENT_SEARCH";
-          }
           bool searched = false;
           try {
             searched = live_selection->allows(LiveGpuSelection::Nvidia, primary_selection_token) &&
@@ -2509,7 +2566,9 @@ int main(int argc,char **argv) {
                 if (stratum_client->current_generation() != pool_job.generation ||
                     stop.load(std::memory_order_relaxed) || pom_lifecycle.cancel_pom(pom_epoch)) return;
                 telemetry.work_launched(batch_count);
-                search = resident->run(pph, header.timestamp, header.daa_score, eff_target, batch_start, batch_count);
+                search = run_resident("CUDA_RESIDENT_SEARCH", [&] {
+                  return resident->run(pph, header.timestamp, header.daa_score, eff_target, batch_start, batch_count);
+                });
                 telemetry.work_completed(search.completed * walk_steps, search.completed);
                 if(search.completed)note_ai_pom_resumed();
               });
@@ -2518,10 +2577,6 @@ int main(int argc,char **argv) {
             continue;
           }
           if (!searched || search.completed == 0) continue;
-          if (pom_admission.recovered()) {
-            std::cout << "POM_ADMISSION state=READY budget=ADMITTED\n" << std::flush;
-            telemetry.set_state("ACTIVE", "IDLE", "", submit_enabled ? "ARMED" : "DISABLED");
-          }
           telemetry.record_search_host(preparation_end_ns - preparation_start_ns, refresh_end_ns - preparation_end_ns);
           pool_nonce_exhausted=consume_nonce_interval(nonce_cursor,pool_job.nonce_fixed|pool_job.nonce_mask,search.completed);
           if(pool_nonce_exhausted) std::cout<<"NONCE_RANGE_EXHAUSTED backend=CUDA action=WAIT_NEW_JOB\n"<<std::flush;
@@ -2535,6 +2590,7 @@ int main(int argc,char **argv) {
           }
           telemetry.eligible_attempts(search.completed);
           completed += search.completed;
+          if (!v5) confirm_pom(false, AdmissionEvidence::SearchCompleted);
           const bool expected_winner = search.winner.has_value();
           if (!expected_winner && startup_parity_verified) continue;
           const auto wire_header_bytes = pool_job.wire_header.SerializeAsString();
@@ -2561,7 +2617,9 @@ int main(int argc,char **argv) {
               const bool diagnosed = gpu_ownership.run_pom([&] {
                 if (pom_lifecycle.cancel_pom(pom_epoch)) throw PomPauseCancelled{};
                 if (!resident || !resident->v5_ready_for(pad)) throw std::runtime_error("H15 pad was released during witness");
-                diagnostic = resident->diagnose_v5(pph, header.timestamp, header.daa_score, winning_nonce);
+                diagnostic = run_resident("CUDA_RESIDENT_VERIFY", [&] {
+                  return resident->diagnose_v5(pph, header.timestamp, header.daa_score, winning_nonce);
+                });
               });
               if (!diagnosed) continue;
               const auto final = final_state(diagnostic);
@@ -2662,7 +2720,6 @@ int main(int argc,char **argv) {
                 << ",\"proof_total_ms\":" << (pack_end_ns - proof_begin_ns) / 1e6 << "}\n";
 
               release_verified_nonwinner_artifacts(paths, true, target_met);
-              startup_parity_verified = true;
               telemetry.proof_completed();
               telemetry.proof_rust_verified();
               std::osyncstream(std::cout) << "LIVE_H15_CUDA_NONCE=PASS nonce=" << winning_nonce
@@ -2670,6 +2727,11 @@ int main(int argc,char **argv) {
                                           << (target_met ? "true" : "false") << "\n" << std::flush;
               if (target_met) telemetry.target_satisfied();
               require_current_generation("after_rust");
+              if (!stop.load() && !pom_lifecycle.cancel_pom(pom_epoch) &&
+                  live_selection->allows(LiveGpuSelection::Nvidia, primary_selection_token)) {
+                startup_parity_verified = true;
+                confirm_pom(true, AdmissionEvidence::ProofVerified);
+              }
               if (!target_met) telemetry.proof_fresh(false);
               if (target_met) {
                 if (!stratum_client->is_job_current(pool_job.generation, pool_job.job_id) ||
@@ -2775,7 +2837,11 @@ int main(int argc,char **argv) {
         }
         const auto &block=*active_block;
         const bool v5=block.header().daascore()>=pom_v5_activation_daa;
-        if(parity_v5!=v5){startup_parity_verified=false;parity_v5=v5;}
+        if (parity_v5 != v5) {
+          startup_parity_verified = false;
+          parity_v5 = v5;
+          if (v5 && !primary_vulkan) telemetry.await_pom_admission();
+        }
         const auto &prepared_template=*active_prepared_template;
         const auto &header=prepared_template.header;
         const auto &pph=prepared_template.pre_pow; const auto &target=prepared_template.target;
@@ -2903,7 +2969,6 @@ int main(int argc,char **argv) {
 #else
         const auto batch_start=nonce_cursor;
 #endif
-        telemetry.set_gpu_activity("CUDA_RESIDENT_SEARCH");
         bool searched=false;
         try { searched=live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)&&gpu_ownership.run_pom([&]{if(pom_lifecycle.cancel_pom(pom_epoch))throw PomPauseCancelled{};
           // v5 pad shares VRAM with the model, not the full inference KV cache.
@@ -2926,7 +2991,9 @@ int main(int argc,char **argv) {
           }else if(resident->v5_pad_bytes())resident->release_v5();
           if(!job.lease.valid()||!queue.admission_allowed(job.generation)||(stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch))) return;
           telemetry.work_launched(batch_count);
-          search=resident->run(pph,header.timestamp,header.daa_score,target.little_endian,batch_start,batch_count);
+          search = run_resident("CUDA_RESIDENT_SEARCH", [&] {
+            return resident->run(pph, header.timestamp, header.daa_score, target.little_endian, batch_start, batch_count);
+          });
           telemetry.work_completed(search.completed*walk_steps,search.completed);
           if(search.completed)note_ai_pom_resumed();
         });
@@ -2935,10 +3002,6 @@ int main(int argc,char **argv) {
           continue;
         }
         if(!searched||search.completed==0)continue;
-        if(pom_admission.recovered()) {
-          std::cout<<"POM_ADMISSION state=READY budget=ADMITTED\n"<<std::flush;
-          telemetry.set_state("ACTIVE","IDLE","",submit_enabled?"ARMED":"DISABLED");
-        }
         telemetry.record_search_host(preparation_end_ns-preparation_start_ns,refresh_end_ns-preparation_end_ns);
         nonce_cursor+=search.completed;
         telemetry.record_cuda_times(search.kernel_ms,0,0,search.kernel_ms);
@@ -2970,7 +3033,9 @@ int main(int argc,char **argv) {
           Walk diagnostic;
           const bool diagnosed=gpu_ownership.run_pom([&]{if(pom_lifecycle.cancel_pom(pom_epoch))throw PomPauseCancelled{};
             if(!resident||!resident->v5_ready_for(pad))throw std::runtime_error("H15 pad was released during witness");
-            diagnostic=resident->diagnose_v5(pph,header.timestamp,header.daa_score,winning_nonce);
+            diagnostic = run_resident("CUDA_RESIDENT_VERIFY", [&] {
+              return resident->diagnose_v5(pph, header.timestamp, header.daa_score, winning_nonce);
+            });
           });
           if(!diagnosed)continue;
 
@@ -3035,7 +3100,6 @@ int main(int argc,char **argv) {
             std::lock_guard lk(rust_verifier_mutex);
             rust_verifier.verify(artifacts.context_prefix,artifacts.trace,wire);
           }
-          startup_parity_verified=true;
           telemetry.proof_completed();telemetry.proof_rust_verified();
           const auto fresh = [&, lease=job.lease, generation=job.generation,
                               pom_epoch, primary_selection_token] {
@@ -3045,7 +3109,11 @@ int main(int argc,char **argv) {
                    queue.submission_allowed(generation);
           };
           const bool proof_is_fresh = fresh();
-          if(proof_is_fresh)telemetry.proof_fresh(false);
+          if(proof_is_fresh) {
+            startup_parity_verified = true;
+            confirm_pom(true, AdmissionEvidence::ProofVerified);
+            telemetry.proof_fresh(false);
+          }
           else {
             telemetry.proof_stale();
             if(target_met)
@@ -3382,13 +3450,16 @@ int main(int argc,char **argv) {
           const auto rust_child_cpu_ms=rust_result.cpu_ms;
           std::cout<<rust_result.summary<<"\n"<<std::flush;
           telemetry.proof_rust_verified();
-          startup_parity_verified=true;
           const auto rust_verify_ms=(monotonic_ns()-rust_start_ns)/1.0e6;
           telemetry.record_proof_times(proof_build_ms, rust_verify_ms);
           profile_phase(job.generation,nonce,"official_rust_verify",rust_start_ns,monotonic_ns(),
                         "\"verifier_child_cpu_ms\":"+std::to_string(rust_child_cpu_ms));
           const bool current_after_rust=live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token)&&job.lease.valid()&&!(stop.load(std::memory_order_relaxed)||pom_lifecycle.cancel_pom(pom_epoch))&&
               queue.wait_refresh_resolved(job.generation);
+          if (current_after_rust) {
+            startup_parity_verified = true;
+            confirm_pom(false, AdmissionEvidence::ProofVerified);
+          }
           if(!current_after_rust) {
             if(!target_met) {
               telemetry.proof_stale();

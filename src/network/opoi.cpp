@@ -275,6 +275,7 @@ struct StockLlamaRuntime::Impl {
   void (*q8c_release)(int){};
   void (*q8s_release)(int){};
   bool scratch_active{true};
+  std::function<void(bool, std::uint32_t)> task_context_observer;
   std::string gguf;
   int abi{};
   std::uint32_t context_capacity{};
@@ -536,6 +537,15 @@ void StockLlamaRuntime::use_task_context() {
   if(!impl_ || !impl_->trace || (impl_->abi!=8 && impl_->abi!=9 && impl_->abi!=16))
     throw std::runtime_error("Task context requires stock llama ABI8/9");
   const std::lock_guard lock(impl_->mutex);
+  const bool observe = impl_->task_context_observer &&
+      (impl_->scratch_active || impl_->trace->task_context_pending());
+  const auto observe_context = [&](bool before) {
+    if (observe) {
+      try { impl_->task_context_observer(before, impl_->trace->allocated_context()); }
+      catch (...) { /* Diagnostics cannot change the context transition. */ }
+    }
+  };
+  observe_context(true);
   if (impl_->scratch_active) {
     if (impl_->abi == 9 || impl_->abi == 16) {
       (void)impl_->trace->configure_sequence({}, 0, 0, 0, 0);
@@ -551,9 +561,15 @@ void StockLlamaRuntime::use_task_context() {
       impl_->q8c_release(0);
     }
     impl_->scratch_active = false;
-    return;
+  } else {
+    impl_->trace->use_task_context();
   }
-  impl_->trace->use_task_context();
+  observe_context(false);
+}
+
+void StockLlamaRuntime::set_task_context_observer(std::function<void(bool, std::uint32_t)> observer) {
+  const std::lock_guard lock(impl_->mutex);
+  impl_->task_context_observer = std::move(observer);
 }
 
 std::uint32_t StockLlamaRuntime::configure_trace(std::span<const std::uint8_t> manifest, std::uint32_t positions, std::uint32_t expected_leaves) {

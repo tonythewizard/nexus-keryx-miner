@@ -10,8 +10,77 @@ static void require(bool ok, const char *message) {
   if (!ok) { std::cerr << "NATIVE_TELEMETRY=FAIL reason=" << message << '\n'; std::exit(1); }
 }
 
+static void check_pom_admission(std::uint64_t start) {
+  using namespace keryx::nexus;
+  using Evidence = NativePomTelemetry::PomAdmissionEvidence;
+  NativePomTelemetry telemetry(start);
+  telemetry.set_state("ACTIVE", "IDLE", "", "ARMED");
+  telemetry.await_pom_admission();
+  telemetry.work_launched(256);
+  telemetry.work_completed(256 * 256, 256);
+  require(!telemetry.confirm_pom_admission(true, Evidence::SearchCompleted),
+          "the first v5 search batch must not publish READY");
+  auto snapshot = telemetry.json_snapshot(start);
+  require(snapshot.find("\"mining\":\"PAUSED\"") != std::string::npos &&
+          snapshot.find("\"pause_reason\":\"POM_VERIFICATION_PENDING\"") != std::string::npos,
+          "v5 startup must wait for verification");
+  require(telemetry.confirm_pom_admission(true, Evidence::ProofVerified) &&
+          !telemetry.confirm_pom_admission(true, Evidence::ProofVerified),
+          "successful verification must release admission exactly once");
+
+  constexpr auto folds = 34'943'984ULL;
+  const auto budget = pom_fold_trace_budget(folds, true, 150'000'000);
+  telemetry.set_gpu_activity("CUDA_RESIDENT_SEARCH");
+  telemetry.report_pom_admission_issue(PomAdmissionPhase::FoldAdmission, "fixture", budget);
+  snapshot = telemetry.json_snapshot(start);
+  require(snapshot.find("\"mining\":\"DEGRADED_NO_VRAM\"") != std::string::npos &&
+          snapshot.find("\"pause_reason\":\"POM_FOLD_ADMISSION_DENIED\"") != std::string::npos &&
+          snapshot.find("\"gpu_activity\":\"IDLE\"") != std::string::npos &&
+          snapshot.find("CUDA_RESIDENT_SEARCH") == std::string::npos,
+          "fold admission failure must clear GPU search activity and report its reason");
+  require(snapshot.find("\"phase\":\"fold_admission\"") != std::string::npos &&
+          snapshot.find("\"pad_bytes\":0,\"fold_bytes\":34943984") != std::string::npos &&
+          snapshot.find("\"deficit_bytes\":19623536") != std::string::npos &&
+          snapshot.find("\"gpu_uuid\":\"fixture\",\"ai_service\":\"RETAINED\"") != std::string::npos,
+          "fold admission telemetry must report the requested resource and its shortfall");
+  telemetry.set_state("PAUSED", "RUNNING", "AI_INFERENCE", "ARMED");
+  require(telemetry.json_snapshot(start).find("\"pause_reason\":\"AI_INFERENCE\"") != std::string::npos,
+          "AI activity must take priority over PoM admission");
+  telemetry.set_state("ACTIVE", "IDLE", "", "ARMED");
+  require(!telemetry.confirm_pom_admission(true, Evidence::SearchCompleted) &&
+          telemetry.json_snapshot(start).find("\"mining\":\"DEGRADED_NO_VRAM\"") != std::string::npos,
+          "AI completion and a retry batch must leave v5 recovery gated");
+  require(telemetry.confirm_pom_admission(true, Evidence::ProofVerified) &&
+          telemetry.json_snapshot(start).find("\"mining\":\"ACTIVE\"") != std::string::npos,
+          "verified retry must restore ACTIVE");
+
+  telemetry.report_pom_admission_issue(PomAdmissionPhase::PadAdmission, "fixture",
+                                      pom_v5_budget(1024, 256, folds, 150'000'000));
+  snapshot = telemetry.json_snapshot(start);
+  require(snapshot.find("\"phase\":\"pad_admission\"") != std::string::npos &&
+          snapshot.find("\"pause_reason\":\"POM_PAD_ADMISSION_DENIED\"") != std::string::npos &&
+          snapshot.find("\"pad_bytes\":1024,\"fold_bytes\":34943984") != std::string::npos,
+          "pad preflight must identify all pending v5 resources");
+  telemetry.report_pom_admission_issue(PomAdmissionPhase::CudaOom, "fixture",
+                                      PomVramBudget{.fold_bytes = folds, .reserve_bytes = 0});
+  snapshot = telemetry.json_snapshot(start);
+  require(snapshot.find("\"phase\":\"cuda_oom\"") != std::string::npos &&
+          snapshot.find("\"pause_reason\":\"POM_CUDA_OOM\"") != std::string::npos &&
+          snapshot.find("\"requested_bytes\":34943984") != std::string::npos &&
+          snapshot.find("\"free_bytes\":null,\"deficit_bytes\":null") != std::string::npos,
+          "CUDA OOM must report the failed request even if memory observation fails");
+  telemetry.report_pom_admission_issue(PomAdmissionPhase::TierUnassigned, "fixture");
+  snapshot = telemetry.json_snapshot(start);
+  require(snapshot.find("\"mining\":\"PAUSED\"") != std::string::npos &&
+          snapshot.find("\"pause_reason\":\"POM_TIER_UNASSIGNED\"") != std::string::npos &&
+          snapshot.find("\"phase\":\"tier_unassigned\"") != std::string::npos &&
+          snapshot.find("\"budget_phase\":\"cuda_oom\"") != std::string::npos,
+          "tier withdrawal must keep the original OOM details with their own phase");
+}
+
 int main() {
   constexpr std::uint64_t start = 1'000'000'000ULL;
+  check_pom_admission(start);
   NativePomTelemetry telemetry(start);
   telemetry.set_state("PAUSED", "IDLE", "H15_CHAIN_RESTORE", "ACK");
   telemetry.h15_restore_finished();

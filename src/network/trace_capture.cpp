@@ -25,7 +25,7 @@ TraceCapture::TraceCapture(TraceApi api, void *model, std::uint32_t context, std
 }
 void TraceCapture::use_task_context() {
   require((api_.abi==8 || api_.abi==9 || api_.abi==16) && api_.context_acquire,"Task context requires ABI8/9 context acquisition");
-  if (!context_full_ && allocated_context_) return;
+  if (!task_context_pending()) return;
   const int got=api_.context_acquire(model_,64);
   allocated_context_=got>0 ? static_cast<std::uint32_t>(got) : 0;
   context_full_=false;

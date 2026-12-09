@@ -183,7 +183,10 @@ int main(int argc,char **argv) {
     }
     return 0;
   }catch(const keryx::nexus::PomVramAdmissionDenied &e){
-    std::cerr<<e.what()<<" required_pad="<<e.budget.pad_bytes<<" required_metadata="<<e.budget.metadata_bytes
-             <<" free="<<e.budget.free_bytes<<" reserve="<<e.budget.reserve_bytes<<"\n";return 2;
+    std::cerr<<e.what()<<" phase="<<keryx::nexus::pom_admission_phase(e.phase)
+             <<" required_pad="<<e.budget.pad_bytes<<" required_fold="<<e.budget.fold_bytes
+             <<" required_metadata="<<e.budget.metadata_bytes<<" required_trace="<<e.budget.trace_bytes
+             <<" free="<<(e.budget.free_bytes ? std::to_string(*e.budget.free_bytes) : "unknown")
+             <<" reserve="<<e.budget.reserve_bytes<<"\n";return 2;
   }catch(const std::exception &e){std::cerr<<e.what()<<"\n";return 1;}
 }

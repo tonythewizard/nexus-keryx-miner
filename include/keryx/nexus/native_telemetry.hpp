@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keryx/nexus/pom_vram_admission.hpp"
+
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -140,6 +142,33 @@ class NativePomTelemetry final {
     pause_reason_ = std::move(pause_reason);
     submission_state_ = std::move(submission);
   }
+  enum class PomAdmissionEvidence { SearchCompleted, ProofVerified };
+
+  void await_pom_admission() {
+    std::lock_guard lock(state_mutex_);
+    pom_admission_pending_ = true;
+  }
+  void report_pom_admission_issue(PomAdmissionPhase phase, std::string_view gpu_uuid,
+                                  std::optional<PomVramBudget> budget = std::nullopt) {
+    std::lock_guard lock(state_mutex_);
+    pom_admission_pending_ = true;
+    auto budget_phase = phase;
+    if (phase == PomAdmissionPhase::TierUnassigned && pom_admission_issue_ &&
+        pom_admission_issue_->gpu_uuid == gpu_uuid) {
+      budget = pom_admission_issue_->budget;
+      budget_phase = pom_admission_issue_->budget_phase;
+    }
+    pom_admission_issue_ = PomAdmissionIssue{phase, std::string(gpu_uuid), budget, budget_phase};
+    gpu_activity_ = "IDLE";
+  }
+  bool confirm_pom_admission(bool verification_required, PomAdmissionEvidence evidence) {
+    std::lock_guard lock(state_mutex_);
+    if (!pom_admission_pending_ ||
+        (verification_required && evidence != PomAdmissionEvidence::ProofVerified)) return false;
+    pom_admission_pending_ = false;
+    pom_admission_issue_.reset();
+    return true;
+  }
   void h15_restore_finished() {
     std::lock_guard lock(state_mutex_);
     if (mining_state_ == "PAUSED" && pause_reason_ == "H15_CHAIN_RESTORE") {
@@ -240,6 +269,7 @@ class NativePomTelemetry final {
     std::string mining, inference, pause, submission, payout, escrow_pubkey, service_identity, gpu_activity, pom_backend;
     bool wallet_authorized{};
     StratumFields stratum;
+    std::optional<PomAdmissionIssue> admission_issue;
     {
       std::lock_guard lock(state_mutex_);
       mining = mining_state_;
@@ -253,6 +283,12 @@ class NativePomTelemetry final {
       pom_backend = pom_backend_;
       wallet_authorized = wallet_authorized_;
       stratum = stratum_;
+      admission_issue = pom_admission_issue_;
+      // Admission gates PoM while the underlying AI and lifecycle states keep their priority.
+      if (mining == "ACTIVE" && pom_admission_pending_) {
+        mining = admission_issue ? pom_admission_mining_state(admission_issue->phase) : "PAUSED";
+        pause = admission_issue ? pom_admission_pause_reason(admission_issue->phase) : "POM_VERIFICATION_PENDING";
+      }
     }
     const auto elapsed_ns = now_ns >= started_ns_ ? now_ns - started_ns_ : 0;
     std::ostringstream out;
@@ -347,11 +383,39 @@ class NativePomTelemetry final {
         << "\",\"pool_metadata_sent\":"<<stratum.pool_metadata_sent<<",\"pool_metadata_acked\":"<<stratum.pool_metadata_acked
         << ",\"pool_trace_ready\":"<<(stratum.pool_trace_ready?"true":"false")
         << ",\"last_share_status\":\"" << escape_json(stratum.last_share_status)
-        << "\"}}";
+        << "\"}";
+    if (admission_issue) {
+      const auto &issue = *admission_issue;
+      out << ",\"pom_admission\":{\"phase\":\"" << pom_admission_phase(issue.phase)
+          << "\",\"pause_reason\":\"" << pom_admission_pause_reason(issue.phase)
+          << "\",\"gpu_uuid\":\"" << escape_json(issue.gpu_uuid) << "\",\"ai_service\":\"RETAINED\"";
+      if (issue.budget) {
+        const auto &b = *issue.budget;
+        const auto optional_bytes = [](std::optional<std::uint64_t> bytes) {
+          return bytes ? std::to_string(*bytes) : "null";
+        };
+        out << ",\"budget_phase\":\"" << pom_admission_phase(issue.budget_phase)
+            << "\",\"requested_bytes\":" << b.requested_bytes()
+            << ",\"required_bytes\":" << b.required_bytes()
+            << ",\"pad_bytes\":" << b.pad_bytes << ",\"fold_bytes\":" << b.fold_bytes
+            << ",\"metadata_bytes\":" << b.metadata_bytes << ",\"trace_bytes\":" << b.trace_bytes
+            << ",\"other_bytes\":" << b.other_bytes << ",\"alignment_bytes\":" << b.alignment_bytes
+            << ",\"reserve_bytes\":" << b.reserve_bytes << ",\"free_bytes\":" << optional_bytes(b.free_bytes)
+            << ",\"deficit_bytes\":" << optional_bytes(b.deficit_bytes());
+      }
+      out << '}';
+    }
+    out << '}';
     return out.str();
   }
 
  private:
+  struct PomAdmissionIssue {
+    PomAdmissionPhase phase;
+    std::string gpu_uuid;
+    std::optional<PomVramBudget> budget;
+    PomAdmissionPhase budget_phase;
+  };
   double eligible_rate(std::uint64_t now,std::uint64_t seconds) const {
     std::lock_guard lock(history_mutex_);return rate_locked(now,seconds,Metric::Eligible);
   }
@@ -423,6 +487,8 @@ class NativePomTelemetry final {
   std::atomic_uint active_inference_{0};
   std::atomic_uint active_audit_replays_{0};
   std::string gpu_activity_{"WAITING"};
+  bool pom_admission_pending_{};
+  std::optional<PomAdmissionIssue> pom_admission_issue_;
   std::string pom_backend_{"UNKNOWN"};
   std::string payout_address_{}, escrow_public_key_{}, service_identity_{};
   bool wallet_authorized_{};

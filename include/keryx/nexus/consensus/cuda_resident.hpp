@@ -2,9 +2,17 @@
 #include "keryx/nexus/consensus/pom_v5.hpp"
 #include "keryx/nexus/gguf_reader.hpp"
 #include "keryx/nexus/opoi.hpp"
+#include <cstddef>
 #include <memory>
 #include <optional>
+#include <string_view>
 namespace keryx::nexus::consensus {
+struct CudaMemoryInfo {
+  std::size_t free_bytes{}, total_bytes{};
+};
+// Read the already-active authorized primary context and restore the caller's context.
+std::optional<CudaMemoryInfo> cuda_pom_memory_info(std::string_view uuid);
+
 struct ResidentSearchResult {
   std::optional<std::uint64_t> winner;
   std::uint64_t completed{};

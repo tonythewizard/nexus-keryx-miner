@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -84,6 +85,8 @@ public:
   // ABI8/9. Caller must release/synchronize any PoM pad before switching
   // context; acquisition never resets the shared CUDA primary context.
   void use_task_context();
+  // Observes GPU memory around task-context acquisition or scratch release.
+  void set_task_context_observer(std::function<void(bool before, std::uint32_t tokens)> observer);
   // ABI6/8/9. The caller must own exclusive GPU admission; no transaction is
   // signed or submitted by these methods. ABI3 always fails closed here.
   std::uint32_t configure_trace(std::span<const std::uint8_t> manifest, std::uint32_t positions, std::uint32_t expected_leaves = 0);

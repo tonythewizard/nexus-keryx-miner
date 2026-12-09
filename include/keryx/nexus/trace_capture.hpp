@@ -90,6 +90,7 @@ public:
       std::uint32_t n_recur,std::uint32_t heads,std::uint32_t interval,std::uint32_t minimum_positions=0);
   std::vector<SequenceCapture> replay_sequence(const TracedGeneration &,std::span<const SequenceSpan>,std::uint32_t max_chunks);
   bool length_aware() const noexcept { return api_.generate_n != nullptr; }
+  bool task_context_pending() const noexcept { return context_full_ || allocated_context_ == 0; }
   void use_task_context();
   void ensure_full_context(std::size_t minimum_positions=0);
   std::uint32_t allocated_context() const noexcept { return allocated_context_; }

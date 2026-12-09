@@ -37,9 +37,19 @@ struct Buffer {CUdeviceptr ptr{};CUcontext context{};
   Buffer(Buffer&&o)noexcept:ptr(o.ptr),context(o.context){o.ptr=0;}
   ~Buffer(){if(ptr){cuCtxSetCurrent(context);cuMemFree(ptr);}}
   void release_checked(){if(ptr){check(cuCtxSetCurrent(context),"PoM cleanup context");check(cuMemFree(ptr),"PoM cleanup allocation");ptr=0;}}
-  void allocate(std::size_t n){check(cuCtxGetCurrent(&context),"allocation context");const auto result=cuMemAlloc(&ptr,n);
-    if(result==CUDA_ERROR_OUT_OF_MEMORY){std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"PoM OOM budget observation");throw PomVramAdmissionDenied({n,0,free},true);}
-    check(result,"resident cuMemAlloc");}
+  void allocate(std::size_t n, std::uint64_t PomVramBudget::*resource = &PomVramBudget::other_bytes) {
+    check(cuCtxGetCurrent(&context), "allocation context");
+    const auto result = cuMemAlloc(&ptr, n);
+    if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+      // Report the actual failed allocation and capacity observed at failure.
+      PomVramBudget budget{.reserve_bytes = 0};
+      budget.*resource = n;
+      std::size_t free = 0, total = 0;
+      if (cuMemGetInfo(&free, &total) == CUDA_SUCCESS) budget.free_bytes = free;
+      throw PomVramAdmissionDenied(budget, PomAdmissionPhase::CudaOom);
+    }
+    check(result, "resident cuMemAlloc");
+  }
 };
 struct V5Resources {
   V5PadSpec spec;
@@ -66,6 +76,28 @@ struct LockstepKernel {
 };
 std::uint64_t le64(const std::uint8_t *p){std::uint64_t v=0;for(unsigned i=0;i<8;++i)v|=std::uint64_t(p[i])<<(8*i);return v;}
 }
+
+std::optional<CudaMemoryInfo> cuda_pom_memory_info(std::string_view uuid) {
+  CUdevice device{};
+  CUuuid id{};
+  unsigned int flags = 0;
+  int active = 0;
+  if (cuInit(0) != CUDA_SUCCESS || cuDeviceGet(&device, 0) != CUDA_SUCCESS ||
+      cuDeviceGetUuid(&id, device) != CUDA_SUCCESS ||
+      uuid_text(id) != uuid || cuDevicePrimaryCtxGetState(device, &flags, &active) != CUDA_SUCCESS ||
+      !active) return std::nullopt;
+  Context context;
+  context.device = device;
+  if (cuDevicePrimaryCtxRetain(&context.value, device) != CUDA_SUCCESS) return std::nullopt;
+  context.retained = true;
+  if (cuCtxPushCurrent(context.value) != CUDA_SUCCESS) return std::nullopt;
+  CudaMemoryInfo info;
+  const auto result = cuMemGetInfo(&info.free_bytes, &info.total_bytes);
+  CUcontext popped{};
+  if (cuCtxPopCurrent(&popped) != CUDA_SUCCESS || result != CUDA_SUCCESS) return std::nullopt;
+  return info;
+}
+
 struct CudaResidentSearch::Impl {
   Context ctx; // last released: model context is never reset
   std::vector<Buffer> uploads;
@@ -146,14 +178,16 @@ struct CudaResidentSearch::Impl {
       check(cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE,previous),"restore resident L2 limit");
   }
 
-  void ensure_folds() {
-    if (tile_folds) return;
+  void ensure_folds(bool trace = false) {
+    if (tile_folds && !trace) return;
     const auto bytes=fold_bytes();
     std::size_t free=0,total=0;
-    check(cuMemGetInfo(&free,&total),"tile fold cache VRAM budget");
-    require_pom_vram({bytes,0,free});
+    check(cuMemGetInfo(&free,&total),"tile fold and trace VRAM budget");
+    require_pom_vram(pom_fold_trace_budget(tile_folds ? 0 : bytes, trace, free),
+                     PomAdmissionPhase::FoldAdmission);
+    if (tile_folds) return;
     auto next=std::make_unique<Buffer>();
-    next->allocate(bytes);
+    next->allocate(bytes, &PomVramBudget::fold_bytes);
     if(bytes>tiles*8)check(cuMemsetD8(next->ptr+tiles*8,0,bytes-tiles*8),"initialize tile fold padding");
     void *args[]={&bases.ptr,&prefix.ptr,&tensor_count,&tiles,&lut.ptr,&shift,&next->ptr};
     check(cuLaunchKernel(fold_kernel,static_cast<unsigned>((tiles+127)/128),1,1,128,1,1,0,resources.stream,args,nullptr),"prepare immutable tile folds");
@@ -173,11 +207,14 @@ struct CudaResidentSearch::Impl {
     constexpr std::size_t pair_bytes=walk_steps*2*tile_bytes;
     std::size_t free=0,total=0;
     check(cuMemGetInfo(&free,&total),"v4 witness VRAM budget");
-    require_pom_vram({tile_folds?0:fold_bytes(),offset_bytes+pair_bytes,free});
+    auto budget = pom_fold_trace_budget(tile_folds ? 0 : fold_bytes(), false, free);
+    budget.trace_bytes = offset_bytes + pair_bytes;
+    budget.alignment_bytes += 2 * PomVramBudget::alignment_per_allocation;
+    require_pom_vram(budget, PomAdmissionPhase::FoldAdmission);
     ensure_folds();
     auto next=std::make_unique<V4Witness>();
-    next->offsets.allocate(offset_bytes);
-    next->pairs.allocate(pair_bytes);
+    next->offsets.allocate(offset_bytes, &PomVramBudget::trace_bytes);
+    next->pairs.allocate(pair_bytes, &PomVramBudget::trace_bytes);
     v4_witness=std::move(next);
   }
 
@@ -191,8 +228,8 @@ struct CudaResidentSearch::Impl {
     if (free<metadata_bytes+path_bytes+64ULL*1024*1024)
       throw std::runtime_error("insufficient VRAM for bounded v4 address pipeline");
     auto next=std::make_unique<V4Paths>();
-    next->addresses.allocate(path_bytes);
-    next->metadata.allocate(metadata_bytes);
+    next->addresses.allocate(path_bytes, &PomVramBudget::metadata_bytes);
+    next->metadata.allocate(metadata_bytes, &PomVramBudget::metadata_bytes);
     void *args[]={&bases.ptr,&prefix.ptr,&tensor_count,&tiles,&lut.ptr,&shift,&tile_folds->ptr,&next->metadata.ptr};
     check(cuLaunchKernel(metadata_kernel,static_cast<unsigned>((tiles+127)/128),1,1,128,1,1,0,resources.stream,args,nullptr),"build immutable v4 address metadata");
     check(cuStreamSynchronize(resources.stream),"complete immutable v4 address metadata");
@@ -280,7 +317,7 @@ struct CudaResidentSearch::Impl {
           ptr=canonical_blob->address+host_prefix.back()*32;
         } else {
           std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"resident upload VRAM budget");
-          require_pom_vram({upload_bytes,0,free});
+          require_pom_vram({.other_bytes = upload_bytes, .free_bytes = free}, PomAdmissionPhase::PadAdmission);
           uploads.emplace_back();uploads.back().allocate(upload_bytes);ptr=uploads.back().ptr;
         }
         check(cuMemcpyHtoD(ptr,reinterpret_cast<const void*>(entry.resident->address),upload_bytes),"upload CPU resident tensor");
@@ -292,7 +329,7 @@ struct CudaResidentSearch::Impl {
           ptr=canonical_blob->address+host_prefix.back()*32;
         } else {
           std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"resident fallback upload VRAM budget");
-          require_pom_vram({upload_bytes,0,free});
+          require_pom_vram({.other_bytes = upload_bytes, .free_bytes = free}, PomAdmissionPhase::PadAdmission);
           uploads.emplace_back();uploads.back().allocate(upload_bytes);ptr=uploads.back().ptr;
         }
         std::vector<std::uint8_t> buf(upload_bytes);
@@ -322,7 +359,10 @@ struct CudaResidentSearch::Impl {
     std::vector<std::uint16_t> host_lut(entries);
     for(std::size_t i=0;i<entries;++i){const auto chunk=std::uint64_t(i)<<shift;const auto j=std::upper_bound(host_prefix.begin(),host_prefix.end(),chunk)-host_prefix.begin()-1;host_lut[i]=static_cast<std::uint16_t>(j);}
     this->host_lut=host_lut;
-    bases.allocate(host_bases.size()*8);prefix.allocate(host_prefix.size()*8);lut.allocate(host_lut.size()*2);winner.allocate(8);sponge.allocate(25*8);h10_seeds.allocate(18432*8);
+    bases.allocate(host_bases.size()*8, &PomVramBudget::metadata_bytes);
+    prefix.allocate(host_prefix.size()*8, &PomVramBudget::metadata_bytes);
+    lut.allocate(host_lut.size()*2, &PomVramBudget::metadata_bytes);
+    winner.allocate(8);sponge.allocate(25*8);h10_seeds.allocate(18432*8);
     check(cuMemcpyHtoD(bases.ptr,host_bases.data(),host_bases.size()*8),"copy tensor descriptors");check(cuMemcpyHtoD(prefix.ptr,host_prefix.data(),host_prefix.size()*8),"copy canonical prefix");check(cuMemcpyHtoD(lut.ptr,host_lut.data(),host_lut.size()*2),"copy chunk LUT");
     {
       const auto layout=inspect_canonical_layout(host_bases,host_prefix);
@@ -475,16 +515,20 @@ bool CudaResidentSearch::prepare_v5(const V5PadSpec&spec,const std::function<boo
   if(spec.tiles>std::numeric_limits<std::size_t>::max()/tile_bytes)throw std::length_error("v5 pad allocation size overflow");
   if(cancelled&&cancelled())return false;
   const auto bytes=static_cast<std::size_t>(spec.tiles)*tile_bytes;
-  std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"v5 VRAM admission");
   const auto chunks=(p.tiles+spec.tiles)*32;
   const auto lut_entries=static_cast<std::size_t>(((chunks-1)>>p.shift)+1);
-  const auto metadata_bytes=(p.canonical_bases.size()+2)*16+lut_entries*2;
-  const auto pending_folds=(!p.contiguous_weights || !p.lockstep) && !p.tile_folds ? p.fold_bytes() : 0;
-  require_pom_vram({bytes,metadata_bytes+pending_folds,free});
+  std::vector<std::uint64_t>bases,prefix{0};const auto cap=p.tiles*32;
+  for(std::size_t j=0;j<p.canonical_bases.size()&&p.canonical_prefix[j]<cap;++j){bases.push_back(p.canonical_bases[j]);prefix.push_back(std::min(cap,p.canonical_prefix[j+1]));}
+  if(prefix.back()!=cap||bases.size()>=65535)throw std::runtime_error("invalid v5 canonical weight prefix");
+  const auto metadata_bytes=(bases.size()+1+prefix.size()+1)*sizeof(std::uint64_t)+lut_entries*sizeof(std::uint16_t);
+  std::size_t free=0,total=0;check(cuMemGetInfo(&free,&total),"v5 VRAM admission");
+  // Traced verification uses the fallback route even with contiguous weights.
+  require_pom_vram(pom_v5_budget(bytes, metadata_bytes, p.tile_folds ? 0 : p.fold_bytes(), free),
+                   PomAdmissionPhase::PadAdmission);
   auto next=std::make_unique<V5Resources>();next->spec=spec;next->pad_steps=steps;
   next->reciprocal=UINT64_MAX/spec.tiles;
   try {
-  next->pad.allocate(bytes);
+  next->pad.allocate(bytes, &PomVramBudget::pad_bytes);
   const auto words=v5_pad_seed_words(spec.seed);
   const auto entries=spec.tiles*32;
   // Each slice fills at most 32 MiB. Synchronize only this stream before checking
@@ -498,14 +542,13 @@ bool CudaResidentSearch::prepare_v5(const V5PadSpec&spec,const std::function<boo
     check(cuStreamSynchronize(p.resources.stream),"complete v5 pad slice");
   }
   if(cancelled&&cancelled())return false;
-  std::vector<std::uint64_t>bases,prefix{0};const auto cap=p.tiles*32;
-  for(std::size_t j=0;j<p.canonical_bases.size()&&p.canonical_prefix[j]<cap;++j){bases.push_back(p.canonical_bases[j]);prefix.push_back(std::min(cap,p.canonical_prefix[j+1]));}
-  if(prefix.back()!=cap||bases.size()>=65535)throw std::runtime_error("invalid v5 canonical weight prefix");
   bases.push_back(next->pad.ptr);prefix.push_back(chunks);
   next->tensor_count=static_cast<std::uint32_t>(bases.size());
   std::vector<std::uint16_t>lut(lut_entries);
   for(std::size_t j=0;j<lut_entries;++j)lut[j]=static_cast<std::uint16_t>(std::upper_bound(prefix.begin(),prefix.end(),std::uint64_t(j)<<p.shift)-prefix.begin()-1);
-  next->bases.allocate(bases.size()*8);next->prefix.allocate(prefix.size()*8);next->lut.allocate(lut.size()*2);
+  next->bases.allocate(bases.size()*8, &PomVramBudget::metadata_bytes);
+  next->prefix.allocate(prefix.size()*8, &PomVramBudget::metadata_bytes);
+  next->lut.allocate(lut.size()*2, &PomVramBudget::metadata_bytes);
   check(cuMemcpyHtoD(next->bases.ptr,bases.data(),bases.size()*8),"v5 weight/pad descriptors");
   check(cuMemcpyHtoD(next->prefix.ptr,prefix.data(),prefix.size()*8),"v5 weight/pad prefix");
   check(cuMemcpyHtoD(next->lut.ptr,lut.data(),lut.size()*2),"v5 weight/pad LUT");
@@ -545,12 +588,15 @@ ResidentSearchResult CudaResidentSearch::run_impl(const Hash &pph,std::uint64_t 
   const std::string_view chosen_kernel=route.lockstep2 ? p.lockstep->route_name :
       use_v5_2x ? "v5_fallback_2x" : route.kernel;
   if (!p.v5) p.ensure_v4_paths();
-  else if (!route.lockstep2) p.ensure_folds();
+  else if (!route.lockstep2) p.ensure_folds(trace != nullptr);
   // The segmented v5 implementations read the weight folds on each step.
   // The contiguous walks load full tiles, and the v4 walk uses address metadata.
   if (!trace) p.set_fold_window(p.v5 && !route.lockstep2);
   Buffer trace_offsets,trace_states;
-  if(trace){trace_offsets.allocate(walk_steps*8);trace_states.allocate((walk_steps+1)*tile_bytes);}
+  if (trace) {
+    trace_offsets.allocate(pom_v5_trace_offset_bytes, &PomVramBudget::trace_bytes);
+    trace_states.allocate(pom_v5_trace_state_bytes, &PomVramBudget::trace_bytes);
+  }
   auto bases=p.v5?p.v5->bases.ptr:p.bases.ptr;
   auto prefix=p.v5?p.v5->prefix.ptr:p.prefix.ptr;
   auto lut=p.v5?p.v5->lut.ptr:p.lut.ptr;

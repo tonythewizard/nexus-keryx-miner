@@ -33,12 +33,14 @@ int main(){try{
  for(mode=1;mode<=3;++mode)reject([&]{cap.replay_multi(capture,points,8);});
  mode=0;api.context_acquire=acquire;
  detail::TraceCapture task(api,&mode,8192);task.configure(manifest,128,7);
- task.use_task_context();check(context_calls==1&&last_context==64);
- task.use_task_context();check(context_calls==1);
+ check(task.task_context_pending());
+ task.use_task_context();check(context_calls==1&&last_context==64&&!task.task_context_pending());
+ task.use_task_context();check(context_calls==1&&!task.task_context_pending());
  task.trace_tokens(tokens);task.replay_multi(capture,points,8);check(context_calls==1);
- task.ensure_full_context();check(context_calls==2&&last_context==8192);
+ task.ensure_full_context();check(context_calls==2&&last_context==8192&&task.task_context_pending());
  task.ensure_full_context();check(context_calls==2);
  context_result=-1;reject([&]{task.use_task_context();});
+ check(task.task_context_pending());
  reject([&]{task.trace_tokens(tokens);});
  context_result=1;reject([&]{task.trace_tokens(tokens);});
  context_result=0;task.trace_tokens(tokens);check(last_context==64);

@@ -1,11 +1,60 @@
 #include "keryx/nexus/consensus/resident_route.hpp"
 #include <array>
 #include "keryx/nexus/nonce_interval.hpp"
+#include "keryx/nexus/pom_vram_admission.hpp"
 #include <iostream>
 #include <stdexcept>
 using namespace keryx::nexus::consensus;
 void check(bool b){if(!b)throw std::runtime_error("resident route invariant failed");}
+
+void check_v5_vram_budget() {
+  using namespace keryx::nexus;
+  constexpr std::uint64_t pad = 512ULL * 1024 * 1024;
+  constexpr std::uint64_t folds = 34'943'984;
+  constexpr std::uint64_t metadata = 124'136;
+  constexpr std::uint64_t trace = 265'216;
+  constexpr std::uint64_t alignment = 64 * 1024;
+  constexpr std::uint64_t reserve = 128ULL * 1024 * 1024;
+  constexpr auto requested = pad + metadata + folds + trace;
+  constexpr auto required = requested + 7 * alignment + reserve;
+
+  check(resident_route(true, true, true, true).kernel == "v5_fallback");
+  auto budget = pom_v5_budget(pad, metadata, folds, required - 1);
+  check(budget.pad_bytes == pad && budget.metadata_bytes == metadata &&
+        budget.fold_bytes == folds && budget.trace_bytes == trace);
+  check(budget.alignment_bytes == 7 * alignment && budget.reserve_bytes == reserve);
+  check(budget.requested_bytes() == requested && budget.required_bytes() == required &&
+        budget.deficit_bytes() == 1 && !budget.fits());
+  try {
+    require_pom_vram(budget, PomAdmissionPhase::PadAdmission);
+    check(false);
+  } catch (const PomVramAdmissionDenied &denied) {
+    check(denied.phase == PomAdmissionPhase::PadAdmission && denied.budget.pad_bytes == pad);
+  }
+  budget.free_bytes = required;
+  check(budget.fits());
+
+  const auto reused = pom_v5_budget(pad, metadata, 0, required - folds - alignment);
+  check(reused.fold_bytes == 0 && reused.trace_bytes == trace && reused.fits());
+  check(reused.required_bytes() == required - folds - alignment && reused.deficit_bytes() == 0);
+
+  const auto diagnostic = pom_fold_trace_budget(folds, true, folds + trace + 3 * alignment + reserve - 5);
+  try {
+    require_pom_vram(diagnostic, PomAdmissionPhase::FoldAdmission);
+    check(false);
+  } catch (const PomVramAdmissionDenied &denied) {
+    check(denied.phase == PomAdmissionPhase::FoldAdmission && denied.budget.pad_bytes == 0 &&
+          denied.budget.fold_bytes == folds && denied.budget.deficit_bytes() == 5);
+  }
+  const auto trace_only = pom_fold_trace_budget(0, true, trace + 2 * alignment + reserve);
+  check(trace_only.fits() && trace_only.requested_bytes() == trace && trace_only.fold_bytes == 0);
+
+  const auto too_large = pom_v5_budget(UINT64_MAX, metadata, folds, UINT64_MAX);
+  check(!too_large.fits() && too_large.deficit_bytes() == required - pad);
+}
+
 int main(){
+  check_v5_vram_budget();
   for(unsigned bits:{8U,16U,32U,64U}) {
     const auto last=bits==64?UINT64_MAX:((std::uint64_t(1)<<bits)-1);
     std::uint64_t cursor=last-7;
@@ -39,5 +88,5 @@ int main(){
     check(route.lockstep2==(v5&&layout&&function&&!trace));
     if(v5&&!layout&&!trace)check(route.reason=="no_contiguous_buffer");
   }
-  std::cout<<"RESIDENT_ROUTE=PASS combinations=16 layout_checks=5 GPU=NOT_RUN\n";
+  std::cout<<"RESIDENT_ROUTE=PASS combinations=16 layout_checks=5 v5_vram_budget=PASS GPU=NOT_RUN\n";
 }
