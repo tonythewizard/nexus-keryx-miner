@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <syncstream>
 #include <thread>
 #include <utility>
 
@@ -202,7 +204,8 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
                                              const VerifiedSubmission &verified,
                                              bool enable_live_submit,
                                              std::chrono::seconds timeout,
-                                             const std::function<bool()> &cancelled) {
+                                             const std::function<bool()> &cancelled,
+                                             const std::function<bool()> &stale_before_write) {
   std::unique_lock stream_lock(stream_mutex_); // one correlated request in flight
   const auto begin=std::chrono::steady_clock::now();
   auto phase=begin;
@@ -217,7 +220,10 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
     throw std::invalid_argument("SubmitBlock nonce does not match verified candidate");
 
   SubmitBlockResult output;
-  if(cancelled && cancelled())return output;
+  const auto blocked_before_write = [&] {
+    return (cancelled && cancelled()) || (stale_before_write && stale_before_write());
+  };
+  if(blocked_before_write())return output;
   transition(output, SubmissionState::CandidateValid);
   output.reservation = gate_.reserve(verified);
   const auto candidate_header = consensus::header_from_rpc(block.header());
@@ -236,6 +242,7 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
       // Preserve ambiguity after restart and permit read-only chain observation.
       // A prior wire attempt, even a rejected one, never authorizes a blind replay.
       output.node_error="DURABLE_INTENT_ALREADY_EXISTS; no retransmission";
+      output.transport_error="durable_intent_already_exists";
       transition(output,SubmissionState::UnknownOutcome);return done();
     }
   }
@@ -253,7 +260,7 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
     channel=submit_channel_;
     }
     while(channel->GetState(true)!=GRPC_CHANNEL_READY) {
-      if(cancelled && cancelled())return done();
+      if(blocked_before_write())return done();
       if(std::chrono::system_clock::now()>=deadline)throw std::runtime_error("node RPC channel connection timed out before request was sent");
       channel->WaitForStateChange(channel->GetState(false),
           std::min(deadline,std::chrono::system_clock::now()+std::chrono::milliseconds(10)));
@@ -272,16 +279,22 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
     if(!stream_->wire) {stream_.reset();throw std::runtime_error("could not create persistent SubmitBlock stream");}
   }
   auto *active=stream_.get();
-  std::atomic_bool timed_out{false};
+  enum class Interruption { None, Cancelled, Deadline };
+  std::atomic<Interruption> interruption{Interruption::None};
   // A persistent context cannot carry a per-request gRPC deadline. Cancel the
   // whole stream on timeout/preemption; reconnect only for a NEW candidate.
   std::jthread cancellation([&](std::stop_token stop){
     while(!stop.stop_requested()) {
       if(std::chrono::system_clock::now()>=deadline) {
-        timed_out.store(true);active->context.TryCancel();return;
+        interruption.store(Interruption::Deadline);active->context.TryCancel();return;
       }
-      try {if(cancelled && cancelled()){active->context.TryCancel();return;}}
-      catch(...){active->context.TryCancel();return;}
+      try {
+        if (cancelled && cancelled()) {
+          interruption.store(Interruption::Cancelled);active->context.TryCancel();return;
+        }
+      } catch (...) {
+        interruption.store(Interruption::Cancelled);active->context.TryCancel();return;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   });
@@ -297,35 +310,61 @@ SubmitBlockResult SubmitBlockClient::submit(const protowire::RpcBlock &block,
   payload->mutable_block()->CopyFrom(block);
   payload->set_allownondaablocks(false);
   output.timing.prepare_ms=elapsed(phase);phase=std::chrono::steady_clock::now();
-  if(cancelled && cancelled()) {discard_stream();return done();}
+  if(blocked_before_write() || std::chrono::system_clock::now() >= deadline ||
+     interruption.load() != Interruption::None) {
+    discard_stream();
+    return done();
+  }
   if(!active->wire->Write(request)) {
     output.timing.write_ms=elapsed(phase);
     discard_stream();
     if(submission_ledger_&&!submission_ledger_->observe(ledger_id,SubmissionLedger::State::Unknown))throw std::runtime_error("durable unknown block send failed");
-    transition(output,timed_out.load()?SubmissionState::UnknownAfterTimeout:SubmissionState::UnknownOutcome);
+    const auto cause = interruption.load();
+    output.transport_error = cause == Interruption::Deadline ? "deadline_exceeded" :
+                             cause == Interruption::Cancelled ? "write_cancelled" : "write_failed";
+    transition(output,cause == Interruption::Deadline ? SubmissionState::UnknownAfterTimeout :
+                                                      SubmissionState::UnknownOutcome);
     return done();
   }
   output.timing.write_ms=elapsed(phase);phase=std::chrono::steady_clock::now();
   transition(output,SubmissionState::SubmitSent);
+  std::osyncstream(std::cout) << "LIVE_SUBMIT_SENT state=SUBMIT_SENT hash=" << output.block_hash
+                             << " nonce=" << verified.nonce << '\n' << std::flush;
   if(submission_ledger_) {
     const auto started=std::chrono::steady_clock::now();
-    if(!submission_ledger_->observe(ledger_id,SubmissionLedger::State::Sent))throw std::runtime_error("durable sent block receipt failed");
+    try {
+      if(!submission_ledger_->observe(ledger_id,SubmissionLedger::State::Sent))
+        throw std::runtime_error("durable sent block receipt failed");
+    } catch (...) {
+      discard_stream();
+      throw;
+    }
     output.timing.journal_sent_ms=elapsed(started);
   }
   phase=std::chrono::steady_clock::now();
   protowire::KaspadResponse response;
-  if(!active->wire->Read(&response)||response.id()!=request.id()||!response.has_submitblockresponse()) {
-    output.timing.response_ms=elapsed(phase);phase=std::chrono::steady_clock::now();
+  const bool received = active->wire->Read(&response);
+  output.timing.response_ms=elapsed(phase);
+  phase=std::chrono::steady_clock::now();
+  if(!received||response.id()!=request.id()||!response.has_submitblockresponse()) {
     discard_stream();output.timing.finish_ms=elapsed(phase);
+    const auto cause = interruption.load();
+    if (!received) {
+      output.transport_error = cause == Interruption::Deadline ? "deadline_exceeded" :
+                               cause == Interruption::Cancelled ? "read_cancelled" : "read_failed";
+    } else {
+      output.transport_error = response.id() != request.id() ? "request_id_mismatch" : "unexpected_payload";
+    }
     if(submission_ledger_&&!submission_ledger_->observe(ledger_id,SubmissionLedger::State::Unknown))throw std::runtime_error("durable unknown block response failed");
-    transition(output,timed_out.load()?SubmissionState::UnknownAfterTimeout:SubmissionState::UnknownOutcome);
+    transition(output,output.transport_error == "deadline_exceeded" ? SubmissionState::UnknownAfterTimeout :
+                                                                    SubmissionState::UnknownOutcome);
     return done();
   }
-  output.timing.response_ms=elapsed(phase);
   cancellation.request_stop();cancellation.join();
   // Receipt of the correlated protocol response is the acknowledgement.
   // Keep the bidirectional stream open; do not half-close or Finish here.
-  output.timing.finish_ms=0;
+  if (interruption.load() != Interruption::None) stream_.reset();
+  output.timing.finish_ms=elapsed(phase);
   const auto &result = response.submitblockresponse();
   output.reason = result.rejectreason();
   if (result.has_error()) output.node_error = result.error().message().empty()?"node returned an empty RPC error":result.error().message();

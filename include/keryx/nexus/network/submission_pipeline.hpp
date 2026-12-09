@@ -34,6 +34,7 @@ SubmitBlockResult submit_pom_winner(
     const PomWinner &winner, const std::string &payout_address,
     const std::string &extra_data, bool enable_submit,
     std::chrono::seconds timeout = std::chrono::seconds(5),
-                           const std::function<bool()> &cancelled = {});
+    const std::function<bool()> &cancelled = {},
+    const std::function<bool()> &stale_before_write = {});
 
 } // namespace keryx::nexus::network

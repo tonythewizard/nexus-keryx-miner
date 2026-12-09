@@ -26,6 +26,7 @@ inline network::SubmitBlockResult submit_amd_candidate(network::SubmitBlockClien
   network::PomWinner winner{std::move(verified),candidate.header().daa_score,candidate.final_state(),candidate.header().pom_tier,proof};
   PreparedRpcTemplateCache rpc;const auto &block=rpc.block(job.fields.response_wire);
   if(candidate.recheck()!=WorkGate::Ready)throw AmdAdmissionChanged("AMD job changed before transport");
-  return network::submit_pom_winner(client,block,winner,job.fields.pay_address,job.fields.extra_data,true,std::chrono::seconds(5),cancelled);
+  return network::submit_pom_winner(client,block,winner,job.fields.pay_address,job.fields.extra_data,
+      true,std::chrono::seconds(5),cancelled,[&]{return candidate.recheck()!=WorkGate::Ready;});
 }
 }

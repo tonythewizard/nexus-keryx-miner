@@ -1,5 +1,7 @@
 #pragma once
 
+#include "keryx/nexus/pipeline.hpp"
+
 #include <chrono>
 #include <algorithm>
 #include <cstddef>
@@ -12,6 +14,10 @@
 #include <vector>
 
 namespace keryx::nexus {
+
+inline bool expired_startup_parity_sample(const JobLease &lease, bool target_met) noexcept {
+  return !target_met && !lease.valid();
+}
 
 enum class StartupResult { Pass, Waiting, Degraded, Unknown, Blocked, Fail };
 

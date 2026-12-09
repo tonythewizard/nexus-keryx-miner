@@ -6,6 +6,7 @@
 #include "keryx/nexus/grpc_client.hpp"
 #include "keryx/nexus/grpc_runtime.hpp"
 #include "keryx/nexus/live_job_queue.hpp"
+#include "keryx/nexus/live_event_log.hpp"
 #include "keryx/nexus/gpu_preemption.hpp"
 #include "keryx/nexus/ai_service.hpp"
 #include "keryx/nexus/ai_response_service.hpp"
@@ -911,6 +912,7 @@ int main(int argc, char **argv) {
   if (!pool_mode) {
     ingress_thread = std::thread([&] {
       try {
+        EscrowBlockLog escrow_block_log;
         run_live_job_client(
             endpoint, pay_address, extra_data, job_queue, 0, 0, process_stop,
             [&](const std::string &wire) -> std::string {
@@ -974,12 +976,8 @@ int main(int argc, char **argv) {
                   escrow_watcher->set_claim_construction_enabled(false);
                   const auto escrow_res = escrow_watcher->handle_block(block);
                   escrow_watcher->set_claim_construction_enabled(false);
-                  if (escrow_res.pending_count != 0) {
-                    std::cout << "ESCROW_WATCHER_BLOCK daa=" << block.header().daascore()
-                              << " pending_count=" << escrow_res.pending_count
-                              << " pending_amount_sompi=" << escrow_res.pending_amount_sompi
-                              << " claim_submission=" << (escrow_claims_enabled ? "ENABLED" : "DISABLED") << "\n" << std::flush;
-                  }
+                  escrow_block_log.observe(std::cout, monotonic_ns(), block.header().daascore(),
+                      escrow_res.pending_count, escrow_res.pending_amount_sompi, escrow_claims_enabled);
                   if (!from_backfill && escrow_claims_enabled && !escrow_watcher->validation_in_progress()) {
                     const auto now_ns = monotonic_ns();
                     const auto unix_now = static_cast<std::uint64_t>(
@@ -1710,18 +1708,22 @@ int main(int argc, char **argv) {
 
           if (submit_enabled && submit_client && job.lease.valid() &&
               job_queue.wait_refresh_resolved(job.generation)) {
-            telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
+            telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_PENDING");
             auto submit_res = network::submit_pom_winner(
                 *submit_client, block, pom_winner,
                 job.fields.pay_address, job.fields.extra_data,
-                true, std::chrono::seconds(5), [&] { return !job.lease.valid(); });
+                true, std::chrono::seconds(5),
+                [&] { return process_stop.load() || ai_queue.size() != 0 || gpu_ownership.opoi_pending(); },
+                [&] { return !job.lease.valid() || !job_queue.submission_allowed(job.generation); });
             telemetry.set_state("ACTIVE", "IDLE", "", network::submission_state_name(submit_res.state));
             std::osyncstream(std::cout) << "LIVE_H15_SUBMIT_RESULT source=AMD_VULKAN state="
                                         << network::submission_state_name(submit_res.state)
-                                        << " hash=" << submit_res.block_hash << "\n"
+                                        << " hash=" << submit_res.block_hash
+                                        << " transport_error=" << submit_res.transport_error << "\n"
                                         << "LIVE_SUBMIT_RESULT source=AMD_VULKAN state="
                                         << network::submission_state_name(submit_res.state)
-                                        << " hash=" << submit_res.block_hash << " nonce=" << winning_nonce << "\n" << std::flush;
+                                        << " hash=" << submit_res.block_hash << " nonce=" << winning_nonce
+                                        << " transport_error=" << submit_res.transport_error << "\n" << std::flush;
             if (!submit_res.block_hash.empty()) {
               chain_observers.enqueue({}, [client_ptr = submit_client.get(), submit_res]() mutable {
                 try {

@@ -35,6 +35,7 @@
 #include "keryx/nexus/grpc_header.hpp"
 #include "keryx/nexus/gpu_preemption.hpp"
 #include "keryx/nexus/live_job_queue.hpp"
+#include "keryx/nexus/live_event_log.hpp"
 #include "keryx/nexus/opoi.hpp"
 #include "keryx/nexus/pipeline.hpp"
 #include "keryx/nexus/network/submission_pipeline.hpp"
@@ -1317,7 +1318,7 @@ int main(int argc,char **argv) {
             try {
               result=submit_amd_candidate(*submit_client,*candidate,true,[&]{
                 return stop.load(std::memory_order_relaxed)||ai_requests.size()!=0||
-                       gpu_ownership.opoi_pending()||!cand_job.lease.valid()||
+                       gpu_ownership.opoi_pending()||pom_lifecycle.cancel_pom()||
                        !live_selection->allows(LiveGpuSelection::Amd,selection_token);
               });
             }catch(const AmdAdmissionChanged &) {
@@ -1327,6 +1328,7 @@ int main(int argc,char **argv) {
             }
             telemetry.set_state("ACTIVE","IDLE","",network::submission_state_name(result.state));
             std::osyncstream(std::cout)<<"LIVE_SUBMIT_RESULT source=AMD_VULKAN state="<<network::submission_state_name(result.state)
+                <<" transport_error="<<result.transport_error
                 <<" node_error_hex="<<hex(reinterpret_cast<const std::uint8_t*>(result.node_error.data()),std::min<std::size_t>(result.node_error.size(),1024))
                 <<" reject_reason="<<result.reason<<" hash="<<result.block_hash<<" nonce="<<cand_nonce<<" submit=ENABLED\n"<<std::flush;
             observe_submission(result);
@@ -1750,6 +1752,7 @@ int main(int argc,char **argv) {
              <<" priority=AI_BEFORE_POM\n"<<std::flush;
     ingress=std::thread([&]{
       try {
+        EscrowBlockLog escrow_block_log;
         const auto ingress_rc=run_live_job_client(endpoint,pay,extra,queue,0,0,stop,[&](const std::string &wire) {
         const char *library_env=std::getenv("NEXUS_OPOI_LIBRARY");
         if(!vulkan_ai_config&&(!library_env||!*library_env)) throw std::runtime_error("NEXUS_OPOI_LIBRARY is not configured");
@@ -1930,12 +1933,9 @@ int main(int argc,char **argv) {
               }
             });
           }
-          if (escrow.pending_count != 0)
-            std::cout << "ESCROW_WATCHER_BLOCK daa="
-                      << (block.has_header() ? block.header().daascore() : 0)
-                      << " pending_count=" << escrow.pending_count
-                      << " pending_amount_sompi=" << escrow.pending_amount_sompi
-                      << " claim_submission="<<(escrow_claims_enabled?"ENABLED":"DISABLED")<<"\n" << std::flush;
+          escrow_block_log.observe(std::cout, monotonic_ns(),
+              block.has_header() ? block.header().daascore() : 0,
+              escrow.pending_count, escrow.pending_amount_sompi, escrow_claims_enabled);
         }
       },[&](const std::vector<std::string> &removed_hashes) {
         const auto ai_reorged=ai_response_service->observe_removed_chain_blocks(removed_hashes);
@@ -2936,9 +2936,10 @@ int main(int argc,char **argv) {
             <<(submit_enabled?"ENABLED":"DISABLED")<<" device="<<gpu_uuid<<"\n"<<std::flush;
           if(!submit_enabled)continue;
           try {
-            const auto result=submit_amd_candidate(*submit_client,*candidate,true,cancelled);
+            const auto result=submit_amd_candidate(*submit_client,*candidate,true,cancelled_prepare);
             telemetry.set_state("ACTIVE","IDLE","",network::submission_state_name(result.state));
             std::osyncstream(std::cout)<<"LIVE_SUBMIT_RESULT source=NVIDIA_VULKAN state="<<network::submission_state_name(result.state)
+              <<" transport_error="<<result.transport_error
               <<" reject_reason="<<result.reason<<" hash="<<result.block_hash<<" nonce="<<candidate->nonce()
               <<" node_error_hex="<<hex(reinterpret_cast<const std::uint8_t*>(result.node_error.data()),std::min<std::size_t>(result.node_error.size(),1024))
               <<" submit=ENABLED\n"<<std::flush;
@@ -3044,6 +3045,15 @@ int main(int argc,char **argv) {
           const bool target_met=little_endian_leq(pow,target.little_endian);
           if(target_met!=expected_winner)throw std::runtime_error("H15 GPU/CPU target decision mismatch");
           if(!target_met&&startup_parity_verified)continue;
+          const auto discard_expired_sample = [&](const char *stage) {
+            if (!expired_startup_parity_sample(job.lease, target_met)) return false;
+            telemetry.proof_stale();
+            std::osyncstream(std::cout) << "LIVE_H15_CUDA_STALE_DISCARD generation=" << job.generation
+                << " nonce=" << winning_nonce << " verification_kind=STARTUP_PARITY stage="
+                << stage << '\n' << std::flush;
+            return true;
+          };
+          if (discard_expired_sample("before_gather")) continue;
 
           const auto diagnostic_end_ns=monotonic_ns();
           // 2. Prefetch OS page cache for Merkle tree slabs immediately
@@ -3093,22 +3103,24 @@ int main(int argc,char **argv) {
           const auto name=safe_name(job.generation,winning_nonce);
           const std::array<fs::path,3> paths{outdir/(name+".proof"),outdir/(name+".context"),outdir/(name+".trace")};
           for(const auto &path:paths)if(fs::exists(path))throw std::runtime_error("H15 proof artifact already exists");
+          if (discard_expired_sample("before_artifacts")) continue;
           {std::ofstream f(paths[0],std::ios::binary);put(f,wire.data(),wire.size());}
           {std::ofstream f(paths[1],std::ios::binary);put(f,artifacts.context_prefix.data(),artifacts.context_prefix.size());}
           {std::ofstream f(paths[2],std::ios::binary);put(f,artifacts.trace.data(),artifacts.trace.size());}
           {
             std::lock_guard lk(rust_verifier_mutex);
+            if (discard_expired_sample("before_rust_verify")) continue;
             rust_verifier.verify(artifacts.context_prefix,artifacts.trace,wire);
           }
           telemetry.proof_completed();telemetry.proof_rust_verified();
-          const auto fresh = [&, lease=job.lease, generation=job.generation,
-                              pom_epoch, primary_selection_token] {
-            return lease.valid() && lease.generation()==generation &&
-                   !stop.load() && !pom_lifecycle.cancel_pom(pom_epoch) &&
-                   live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token) &&
-                   queue.submission_allowed(generation);
+          const auto job_current = [&, lease=job.lease, generation=job.generation] {
+            return lease.valid() && lease.generation()==generation && queue.submission_allowed(generation);
           };
-          const bool proof_is_fresh = fresh();
+          const auto interrupted = [&, pom_epoch, primary_selection_token] {
+            return stop.load() || pom_lifecycle.cancel_pom(pom_epoch) ||
+                   !live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token);
+          };
+          const bool proof_is_fresh = !interrupted() && job_current();
           if(proof_is_fresh) {
             startup_parity_verified = true;
             confirm_pom(true, AdmissionEvidence::ProofVerified);
@@ -3132,23 +3144,25 @@ int main(int argc,char **argv) {
             telemetry.target_satisfied();
             // Bounded backpressure: never create an unbounded submit queue.
             if(pending_h15_submit.valid())pending_h15_submit.get();
-            const auto cancelled = [&, fresh] {
-              return !fresh() || proof_audit_failed.load(std::memory_order_acquire) ||
+            const auto cancelled = [&, interrupted] {
+              return interrupted() || proof_audit_failed.load(std::memory_order_acquire) ||
                      ai_requests.size()!=0 || gpu_ownership.opoi_pending();
             };
             if(submit_enabled && proof_is_fresh && !cancelled()){
               network::VerifiedSubmission verified;
               verified.job_id=hex(response_digest.data(),response_digest.size());verified.generation=job.generation;verified.nonce=winning_nonce;
               verified.pom_verified=verified.model_verified=verified.merkle_verified=verified.header_seed_verified=verified.target_satisfied=verified.job_fresh=verified.generation_matches=verified.miner_configured=true;
-              const std::string bytes(reinterpret_cast<const char*>(wire.data()),wire.size());
-              network::PomWinner winner{std::move(verified),header.daa_score,final,header.pom_tier,bytes,walk_model};
+              network::PomWinner winner{std::move(verified),header.daa_score,final,header.pom_tier,
+                  std::string(reinterpret_cast<const char*>(wire.data()),wire.size()),walk_model};
               pending_h15_submit=std::async(std::launch::async,
-                [&,cancelled,block_copy=block,winner=std::move(winner),pay_copy=job.fields.pay_address,
+                [&,cancelled,job_current,block_copy=block,winner=std::move(winner),pay_copy=job.fields.pay_address,
                    extra_copy=job.fields.extra_data,winning_nonce] {
               try {
-                if(cancelled())return;
-                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,true,std::chrono::seconds(5),cancelled);
-                std::osyncstream(std::cout)<<"LIVE_H15_SUBMIT_RESULT state="<<network::submission_state_name(result.state)<<" hash="<<result.block_hash<<"\n"<<std::flush;
+                if(cancelled() || !job_current())return;
+                const auto result=network::submit_pom_winner(*submit_client,block_copy,winner,pay_copy,extra_copy,
+                    true,std::chrono::seconds(5),cancelled,[&]{return !job_current();});
+                std::osyncstream(std::cout)<<"LIVE_H15_SUBMIT_RESULT state="<<network::submission_state_name(result.state)
+                    <<" hash="<<result.block_hash<<" transport_error="<<result.transport_error<<"\n"<<std::flush;
                 const auto timing_value=[](const std::optional<double> &v){return v?std::to_string(*v):std::string("null");};
                 std::osyncstream(std::cout)<<"{\"event\":\"POM_SUBMISSION_TIMING\",\"clock\":\"steady_monotonic\",\"hash\":\""<<result.block_hash
                   <<"\",\"state\":\""<<network::submission_state_name(result.state)<<"\",\"channel_reused\":"<<(result.timing.channel_reused?"true":"false")
@@ -3508,12 +3522,17 @@ int main(int argc,char **argv) {
             const std::string proof_bytes(reinterpret_cast<const char*>(wire.data()),wire.size());
             network::PomWinner winner{std::move(verified),header.daa_score,final,
                                       header.pom_tier,proof_bytes,walk_model};
-            telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_SENT");
+            telemetry.set_state("ACTIVE", "IDLE", "", "SUBMIT_PENDING");
             const auto result=[&] {
               try {
                 return network::submit_pom_winner(
                     *submit_client,block,winner,job.fields.pay_address,
-                    job.fields.extra_data,submit_enabled&&!proof_audit_failed.load(std::memory_order_acquire));
+                    job.fields.extra_data,submit_enabled&&!proof_audit_failed.load(std::memory_order_acquire),
+                    std::chrono::seconds(5),[&]{
+                      return stop.load() || pom_lifecycle.cancel_pom(pom_epoch) || ai_requests.size()!=0 ||
+                             gpu_ownership.opoi_pending() || proof_audit_failed.load(std::memory_order_acquire) ||
+                             !live_selection->allows(LiveGpuSelection::Nvidia,primary_selection_token);
+                    },[&]{return !job.lease.valid() || !queue.submission_allowed(job.generation);});
               } catch (...) {
                 persist_proof_artifacts();
                 throw;
@@ -3522,6 +3541,7 @@ int main(int argc,char **argv) {
               persist_proof_artifacts();
               telemetry.set_state("ACTIVE", "IDLE", "", network::submission_state_name(result.state));
               std::osyncstream(std::cout)<<"LIVE_SUBMIT_RESULT state="<<network::submission_state_name(result.state)
+                       <<" transport_error="<<result.transport_error
                        <<" node_error_hex="<<hex(reinterpret_cast<const std::uint8_t*>(result.node_error.data()),std::min<std::size_t>(result.node_error.size(),1024))<<" reject_reason="<<result.reason<<" hash="<<result.block_hash<<" nonce="<<nonce<<" submit=ENABLED\n"<<std::flush;
               const auto timing_value=[](const std::optional<double> &v){return v?std::to_string(*v):std::string("null");};
               std::osyncstream(std::cout)<<"{\"event\":\"POM_SUBMISSION_TIMING\",\"clock\":\"steady_monotonic\",\"hash\":\""<<result.block_hash

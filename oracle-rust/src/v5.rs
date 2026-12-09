@@ -79,10 +79,6 @@ pub fn verify(path: &Path, real: bool) {
     assert_eq!(witness.tiles.len(), 256);
     assert_eq!(witness.merkle.len(), 256);
     let pad_positions = verify_walk(seed, chunks, pads, &pad_seed, witness, states, offsets);
-    let derived = pom_v5::verify_pom_proof_v5(seed, witness, &root, chunks, &pad_seed, pads)
-        .expect("official v5 proof rejected");
-    assert_eq!(proof.final_state, derived);
-    assert_eq!(proof.pow_value, pom_pow_value_h3(derived, &pph));
     pom_v5::verify_pom_proof_v5_container(
         seed,
         &proof,
@@ -153,6 +149,40 @@ fn verify_walk(
     pad_positions
 }
 
+// Target-valid containers already verify the witness and bind the derived
+// final state to the header hash. The node checks canonical legacy fields and
+// the PoM hash before TargetNotMet, but returns before walking the witness.
+// Startup parity still needs that walk even when the proof cannot win.
+#[allow(clippy::too_many_arguments)]
+fn verify_native_container(
+    seed: u64,
+    proof: &PomProof,
+    chunks: u64,
+    root: &[u8; 32],
+    pad_seed: &[u8; 32],
+    pads: u64,
+    target: &[u8; 32],
+    pph: &[u8; 32],
+) -> Result<u64, pom_v4::PomV4VerifyError> {
+    use pom_v4::PomV4VerifyError::{FinalStateMismatch, MissingV4, TargetNotMet};
+    match pom_v5::verify_pom_proof_v5_container(
+        seed, proof, chunks, root, pad_seed, pads, target, |s| {
+            pom_pow_value_h3(s, pph)
+        },
+    ) {
+        Ok(()) => Ok(proof.final_state),
+        Err(TargetNotMet) => {
+            let witness = proof.v4.as_ref().ok_or(MissingV4)?;
+            let derived = pom_v5::verify_pom_proof_v5(seed, witness, root, chunks, pad_seed, pads)?;
+            if derived != proof.final_state {
+                return Err(FinalStateMismatch);
+            }
+            Ok(derived)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn verify_native(
     seed: u64,
     chunks: u64,
@@ -181,25 +211,8 @@ pub fn verify_native(
     let pads = params::pom_v5_pad_tiles(tier, daa >= params::H16_ACTIVATION_DAA, lineup);
     let pad_seed = pom_v5::v5_pad_seed(tier, &anchor.model_id, root);
     verify_walk(seed, chunks, pads, &pad_seed, witness, states, offsets);
-    let derived = pom_v5::verify_pom_proof_v5(seed, witness, root, chunks, &pad_seed, pads)
-        .expect("official v5 witness rejected");
-    assert_eq!(proof.final_state, derived);
-    assert_eq!(proof.pow_value, pom_pow_value_h3(derived, pph));
-    let container = pom_v5::verify_pom_proof_v5_container(
-        seed,
-        proof,
-        chunks,
-        root,
-        &pad_seed,
-        pads,
-        target,
-        |s| pom_pow_value_h3(s, pph),
-    );
-    if proof.pow_value.iter().rev().cmp(target.iter().rev()) != std::cmp::Ordering::Greater {
-        container.expect("official v5 container rejected target-valid candidate");
-    } else {
-        assert_eq!(container, Err(pom_v4::PomV4VerifyError::TargetNotMet));
-    }
+    let derived = verify_native_container(seed, proof, chunks, root, &pad_seed, pads, target, pph)
+        .expect("official v5 container or parity witness rejected");
     let mut bad = proof.clone();
     let weight = witness
         .tiles
@@ -280,6 +293,67 @@ pub fn verify_native(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_container_checks_the_witness_on_both_sides_of_the_target() {
+        use pom_v4::PomV4VerifyError::*;
+        let blob = crate::blob64();
+        let leaves: Vec<_> = blob
+            .chunks(pom_v4::POM_V4_CHUNK_BYTES)
+            .map(|chunk| *blake3::hash(chunk).as_bytes())
+            .collect();
+        let root = crate::root(&leaves);
+        let chunks = leaves.len() as u64;
+        let seed = 41;
+        let pads = 61;
+        let pad_seed = pom_v5::v5_pad_seed(0, &[7; 32], &root);
+        let pph = [42; 32];
+        let (witness, final_state) = pom_v5::v5_prove(seed, 0, &blob, &leaves, &pad_seed, pads).unwrap();
+        let first_pad = witness.tiles.iter().position(Vec::is_empty).unwrap();
+        let proof = PomProof {
+            tier: 0,
+            trace_root: [0; 32],
+            pow_value: pom_pow_value_h3(final_state, &pph),
+            final_state,
+            initial_trace_path: vec![],
+            final_trace_path: vec![],
+            openings: vec![],
+            steps_v2: None,
+            v3: None,
+            v4: Some(witness),
+            task: None,
+        };
+        assert_ne!(proof.pow_value, [0; 32]);
+        for target in [proof.pow_value, [0; 32]] {
+            let verify = |proof| {
+                verify_native_container(seed, proof, chunks, &root, &pad_seed, pads, &target, &pph)
+            };
+            assert_eq!(verify(&proof), Ok(final_state));
+
+            let mut bad = proof.clone();
+            bad.v4.as_mut().unwrap().merkle[0].path[0][0] ^= 1;
+            assert_eq!(verify(&bad), Err(BadTilePath));
+            let mut bad = proof.clone();
+            bad.v4.as_mut().unwrap().tiles[first_pad] = vec![0; pom_v4::POM_V4_TILE_BYTES];
+            assert_eq!(verify(&bad), Err(WrongTileShape));
+            let mut bad = proof.clone();
+            bad.trace_root[0] = 1;
+            assert_eq!(verify(&bad), Err(NonCanonicalLegacyFields));
+            let mut bad = proof.clone();
+            bad.tier = 1;
+            assert_eq!(verify(&bad), Err(TierMismatch));
+            let mut bad = proof.clone();
+            bad.pow_value[0] ^= 1;
+            assert_eq!(verify(&bad), Err(PowValueMismatch));
+            bad.final_state ^= 1;
+            bad.pow_value = pom_pow_value_h3(bad.final_state, &pph);
+            assert_eq!(
+                verify_native_container(seed, &bad, chunks, &root, &pad_seed, pads, &[0; 32], &pph),
+                Err(FinalStateMismatch)
+            );
+        }
+    }
+
     #[test]
     fn official_attention_phase_window_vectors() {
         use keryx_consensus_core::collateral::attn_phase_window_daa;

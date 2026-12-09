@@ -86,7 +86,8 @@ SubmitBlockResult submit_pom_winner(
     SubmitBlockClient &client, const protowire::RpcBlock &template_block,
     const PomWinner &winner, const std::string &payout_address,
     const std::string &extra_data, bool enable_submit,
-    std::chrono::seconds timeout, const std::function<bool()> &cancelled) {
+    std::chrono::seconds timeout, const std::function<bool()> &cancelled,
+    const std::function<bool()> &stale_before_write) {
   if (!winner.verification.target_satisfied)
     throw std::invalid_argument("candidate does not satisfy target; SubmitBlock not invoked");
   if (!winner.verification.job_fresh || !winner.verification.generation_matches)
@@ -95,7 +96,8 @@ SubmitBlockResult submit_pom_winner(
   auto block = assemble_pom_winner(template_block, winner, payout_address,
                                    extra_data);
   const auto assembly_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-assembly_start).count();
-  auto result=client.submit(block, winner.verification, enable_submit, timeout, cancelled);
+  auto result=client.submit(block, winner.verification, enable_submit, timeout,
+                            cancelled, stale_before_write);
   result.timing.assembly_ms=assembly_ms;
   return result;
 }

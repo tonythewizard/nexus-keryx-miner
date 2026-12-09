@@ -43,6 +43,7 @@ struct SubmitBlockResult {
   std::vector<SubmissionState> transitions;
   protowire::SubmitBlockResponseMessage::RejectReason reason{};
   std::string node_error;
+  std::string transport_error;
   std::string reservation;
   std::string block_hash;
   std::uint64_t block_blue_score{};
@@ -57,11 +58,14 @@ class SubmitBlockClient final {
 public:
   explicit SubmitBlockClient(std::string endpoint, std::filesystem::path submission_journal = {});
   ~SubmitBlockClient();
+  // Cancellation applies throughout the RPC. Job freshness applies through
+  // the last check before Write, since the send itself can trigger a refresh.
   SubmitBlockResult submit(const protowire::RpcBlock &block,
                            const VerifiedSubmission &verified,
                            bool enable_live_submit,
                            std::chrono::seconds timeout = std::chrono::seconds(5),
-                           const std::function<bool()> &cancelled = {});
+                           const std::function<bool()> &cancelled = {},
+                           const std::function<bool()> &stale_before_write = {});
 
   // Polls official GetBlock/GetBlockDagInfo RPC data. CHAIN_OBSERVED means the
   // node returned the block from its DAG. CHAIN_CONFIRMED is an operational

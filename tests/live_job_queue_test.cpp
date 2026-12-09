@@ -1,4 +1,5 @@
 #include "keryx/nexus/live_job_queue.hpp"
+#include "keryx/nexus/startup_readiness.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -15,8 +16,32 @@ TemplateFields fields(std::uint8_t marker, std::uint8_t response_marker = 0) {
   return f;
 }
 
+void check_startup_parity_boundaries() {
+  for (const auto invalidated_at : {0, 1, 2}) {
+    LiveJobQueue queue;
+    (void)queue.publish(fields(1));
+    const auto sample = queue.wait_pop();
+    int completed_stages = 0;
+    for (const auto stage : {0, 1, 2}) { // gather, artifacts, independent verification
+      if (stage == invalidated_at) (void)queue.publish(fields(2));
+      if (expired_startup_parity_sample(sample->lease, false)) break;
+      ++completed_stages;
+    }
+    if (completed_stages != invalidated_at || expired_startup_parity_sample(sample->lease, true))
+      throw std::runtime_error("expired startup sample continued or winner was discarded");
+    const auto replacement = queue.wait_pop();
+    if (expired_startup_parity_sample(replacement->lease, false))
+      throw std::runtime_error("replacement startup sample was discarded");
+    (void)queue.begin_refresh();
+    if (expired_startup_parity_sample(replacement->lease, false) ||
+        queue.submission_allowed(replacement->generation))
+      throw std::runtime_error("unresolved refresh was treated as expired or allowed readiness");
+  }
+}
+
 int main() {
   try {
+    check_startup_parity_boundaries();
     LiveJobQueue queue;
     if (queue.publish(fields(1)) != LiveJobQueue::PublishResult::Published)
       throw std::runtime_error("first job was not published");

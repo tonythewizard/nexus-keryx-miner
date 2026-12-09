@@ -1,4 +1,5 @@
 #include "keryx/nexus/grpc_header.hpp"
+#include "keryx/nexus/live_job_queue.hpp"
 #include "keryx/nexus/network/submit_block_client.hpp"
 #include "keryx/nexus/submission_ledger.hpp"
 #include "messages.grpc.pb.h"
@@ -6,10 +7,12 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <grpcpp/grpcpp.h>
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <thread>
 using namespace keryx::nexus;
 using namespace keryx::nexus::network;
 void check(bool b, const char *s) {
@@ -52,11 +55,14 @@ class Node final : public protowire::RPC::Service {
   std::map<std::string, protowire::RpcBlock> blocks_;
 
 public:
+  static constexpr int unexpected_payload = 5;
+  static constexpr int hold_ack = 6;
   std::atomic_int mode{};
   std::atomic_uint submits{};
   std::atomic_bool hide_blocks{};
+  std::atomic_bool release_ack{};
   grpc::Status MessageStream(
-      grpc::ServerContext *,
+      grpc::ServerContext *context,
       grpc::ServerReaderWriter<protowire::KaspadResponse,
                                protowire::KaspadRequest> *stream) override {
     protowire::KaspadRequest q;
@@ -64,17 +70,27 @@ public:
       protowire::KaspadResponse r;
       r.set_id(q.id());
       if (q.has_submitblockrequest()) {
-        ++submits;
         const auto &b = q.submitblockrequest().block();
         {
           std::lock_guard l(mutex_);
           blocks_[hex(block_id(b))] = b;
         }
+        ++submits;
         if (mode == 1)
           return grpc::Status(grpc::StatusCode::UNAVAILABLE,
                               "synthetic ACK loss");
         if (mode == 2)
           r.set_id(q.id() + 1);
+        if (mode == unexpected_payload) {
+          r.mutable_getinforesponse();
+          if (!stream->Write(r)) break;
+          continue;
+        }
+        if (mode == hold_ack) {
+          while (!release_ack && !context->IsCancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          if (context->IsCancelled()) break;
+        }
         auto *reply = r.mutable_submitblockresponse();
         if (mode == 4)
           reply->mutable_error();
@@ -131,7 +147,7 @@ int main(int argc, char **argv) {
     auto server = builder.BuildAndStart();
     check(bool(server), "mock node start failed");
     const auto endpoint = "grpc://127.0.0.1:" + std::to_string(port);
-    for (int mode = 0; mode < 5; ++mode) {
+    for (int mode = 0; mode <= Node::unexpected_payload; ++mode) {
       node.mode = mode;
       const auto b = candidate(static_cast<unsigned>(mode + 7));
       const auto id = block_id(b);
@@ -154,6 +170,11 @@ int main(int argc, char **argv) {
                                   ? SubmissionState::RpcRejected
                                   : SubmissionState::UnknownOutcome;
         check(result.state == expected, "transport receipt misclassified");
+        const auto error = mode == 1 ? "read_failed" : mode == 2 ? "request_id_mismatch" :
+                           mode == Node::unexpected_payload ? "unexpected_payload" : "";
+        check(result.transport_error == error, "ambiguous ACK cause lost");
+        check(std::count(result.transitions.begin(), result.transitions.end(),
+                         SubmissionState::SubmitSent) == 1, "completed Write is missing");
       }
       check(node.submits == before + 1, "unexpected first wire count");
       {
@@ -197,6 +218,78 @@ int main(int argc, char **argv) {
         check(ledger.lookup(id) == SubmissionLedger::State::ChainObserved,
               "chain evidence not persisted distinctly");
       }
+    }
+    {
+      using namespace std::chrono_literals;
+      LiveJobQueue jobs;
+      TemplateFields fields;
+      fields.network = "mainnet";
+      fields.node_synced = true;
+      fields.block_wire = {1};
+      fields.response_wire = {2};
+      check(jobs.publish(fields) == LiveJobQueue::PublishResult::Published, "fixture publish failed");
+      const auto first = jobs.wait_pop();
+      const auto stale = [&, generation = first->generation] {
+        return !jobs.submission_allowed(generation);
+      };
+      SubmitBlockClient client(endpoint, root / "refresh.journal");
+      const auto verified_for = [](const protowire::RpcBlock &block) {
+        return VerifiedSubmission{"refresh-fixture", 1, block.header().nonce(),
+                                  true, true, true, true, true, true, true, true};
+      };
+      check(jobs.begin_refresh(), "fixture did not open refresh");
+      const auto before = node.submits.load();
+      const auto blocked = candidate(60);
+      const auto skipped = client.submit(blocked, verified_for(blocked), true, 2s, {}, stale);
+      check(skipped.transitions.empty() && node.submits == before, "pre-Write refresh crossed the wire");
+      check(jobs.publish(fields) == LiveJobQueue::PublishResult::Duplicate, "fixture refresh not resolved");
+      node.mode = Node::hold_ack;
+      const auto await_wire = [&](unsigned expected) {
+        const auto until = std::chrono::steady_clock::now() + 1s;
+        while (node.submits < expected && std::chrono::steady_clock::now() < until)
+          std::this_thread::sleep_for(1ms);
+        check(node.submits == expected, "mock did not receive exactly one Write");
+      };
+      const auto fresh = candidate(61);
+      auto reply = std::async(std::launch::async, [&] {
+        return client.submit(fresh, verified_for(fresh), true, 2s, {}, stale);
+      });
+      await_wire(before + 1);
+      check(jobs.begin_refresh(), "fixture did not open post-Write refresh");
+      check(reply.wait_for(35ms) == std::future_status::timeout, "refresh cancelled Read");
+      fields.block_wire = {3};
+      check(jobs.publish(fields) == LiveJobQueue::PublishResult::Published, "fixture did not replace job");
+      check(!first->lease.valid(), "fixture did not invalidate the sent job");
+      check(reply.wait_for(35ms) == std::future_status::timeout, "new generation cancelled Read");
+      node.release_ack = true;
+      check(reply.get().state == SubmissionState::RpcAcknowledged, "post-refresh ACK lost");
+
+      enum class Interrupt { Ai, Stop, Deadline };
+      for (const auto interrupt : {Interrupt::Ai, Interrupt::Stop, Interrupt::Deadline}) {
+        node.release_ack = false;
+        std::atomic_bool ai_pending{}, stopping{};
+        const auto block = candidate(62 + static_cast<unsigned>(interrupt));
+        const auto next = node.submits.load() + 1;
+        auto cancelled = std::async(std::launch::async, [&] {
+          return client.submit(block, verified_for(block), true, 1s,
+                               [&] { return ai_pending.load() || stopping.load(); });
+        });
+        await_wire(next);
+        if (interrupt == Interrupt::Ai) ai_pending = true;
+        if (interrupt == Interrupt::Stop) stopping = true;
+        const auto result = cancelled.get();
+        const bool timeout = interrupt == Interrupt::Deadline;
+        check(result.state == (timeout ? SubmissionState::UnknownAfterTimeout : SubmissionState::UnknownOutcome) &&
+              result.transport_error == (timeout ? "deadline_exceeded" : "read_cancelled"),
+              "ACK interruption reason lost");
+        check(std::count(result.transitions.begin(), result.transitions.end(), SubmissionState::SubmitSent) == 1 &&
+              node.submits == next, "interrupted ACK lost completed Write or repeated it");
+      }
+      node.mode = 0;
+      const auto replacement = candidate(65);
+      const auto result = client.submit(replacement, verified_for(replacement), true);
+      check(result.state == SubmissionState::RpcAcknowledged && result.timing.channel_reused &&
+            !result.timing.stream_reused, "new candidate failed to reconnect after cancelled ACK");
     }
     {
       SubmitBlockClient client(endpoint, root / "gates.journal");

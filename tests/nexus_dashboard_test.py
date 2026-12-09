@@ -547,6 +547,54 @@ class DashboardTests(unittest.TestCase):
         m.ingest(json.dumps({"event": "LIVE_SUBMIT_RESULT", "state": "RPC_REJECTED", "hash": "b" * 64}))
         self.assertEqual(m.stats["submit_sent"], 2)
 
+    def test_submit_sent_counts_only_writes_and_deduplicates_later_results(self):
+        m = dashboard.DashboardModel()
+        written, write_failed, write_timeout, prior_intent = ("a" * 64, "b" * 64, "c" * 64, "d" * 64)
+        m.ingest(f"LIVE_SUBMIT_SENT state=SUBMIT_SENT hash={written} nonce=88")
+        self.assertEqual(m.stats["submit_sent"], 1)
+        self.assertIn(written, m.unresolved_block_submissions)
+        for state, identity, cause in (
+            ("UNKNOWN_OUTCOME", written, "read_cancelled"),
+            ("UNKNOWN_OUTCOME", write_failed, "write_failed"),
+            ("UNKNOWN_AFTER_TIMEOUT", write_timeout, "deadline_exceeded"),
+            ("UNKNOWN_OUTCOME", prior_intent, "durable_intent_already_exists"),
+        ):
+            m.ingest(f"LIVE_H15_SUBMIT_RESULT source=AMD_VULKAN state={state} hash={identity} transport_error={cause}")
+        self.assertEqual(m.stats["submit_sent"], 1)
+        self.assertEqual(m.gpu_block_stats["rx"]["submit_sent"], 1)
+        self.assertEqual(m.stats["rpc_ack"], 0)
+        m.ingest(f"LIVE_SUBMIT_RESULT source=AMD_VULKAN state=RPC_ACKNOWLEDGED hash={written}")
+        self.assertEqual((m.stats["submit_sent"], m.stats["rpc_ack"]), (1, 1))
+        self.assertNotIn(written, m.unresolved_block_submissions)
+        timed_out_after_write = "e" * 64
+        m.ingest(f"LIVE_SUBMIT_SENT state=SUBMIT_SENT hash={timed_out_after_write}")
+        m.ingest(f"LIVE_H15_SUBMIT_RESULT state=UNKNOWN_AFTER_TIMEOUT hash={timed_out_after_write}")
+        self.assertEqual(m.stats["submit_sent"], 2)
+        self.assertIn(timed_out_after_write, m.unresolved_block_submissions)
+
+    def test_sampled_live_events_preserve_snapshot_fields(self):
+        m = dashboard.DashboardModel()
+        template = m.ingest("LIVE_TEMPLATE generation=57 network=mainnet daa=123 synced=true "
+                            "compact_target_bits=0x1e00ffff events=20")
+        self.assertEqual((m.last_job, m.daa, m.synced, m.network), ("57", "123", "true", "mainnet"))
+        self.assertEqual(template["compact_target_bits"], "0x1e00ffff")
+        profile = m.ingest('{"event":"LIVE_TEMPLATE_PROFILE","generation":57,"grpc_request_ms":0.5,'
+                           '"validation_ms":0.2,"events":20}')
+        self.assertIn("RPC 0.50 ms", dashboard.event_summary(profile))
+        self.assertIn("events 20", dashboard.event_summary(profile))
+        refresh = m.ingest("JOB_REFRESH_PENDING source=block_added coalesced=true generation=57 "
+                           "lease_invalidated=false events=18")
+        self.assertIn("block_added", dashboard.event_summary(refresh))
+        self.assertIn("events 18", dashboard.event_summary(refresh))
+        self.assertTrue(dashboard.event_matches("JOB_REFRESH_PENDING", "JOB", refresh))
+        m.ingest("ESCROW_WATCHER_BLOCK daa=123 pending_count=3 pending_amount_sompi=45 "
+                 "claim_submission=ENABLED events=100")
+        self.assertFalse(m.claims_disabled)
+        self.assertEqual(m.escrow_metrics["escrow_pending_outpoints"], "3")
+        m.ingest("ESCROW_WATCHER_BLOCK daa=124 pending_count=0 pending_amount_sompi=0 "
+                 "claim_submission=ENABLED events=2")
+        self.assertEqual(m.escrow_metrics["escrow_pending_outpoints"], "0")
+
     def test_ai_lifecycle_can_advance_from_ack_to_confirmation(self):
         m = dashboard.DashboardModel()
         for state in ["RPC_ACKNOWLEDGED", "RPC_ACKNOWLEDGED", "CHAIN_OBSERVED", "FINALIZED"]:
@@ -560,12 +608,14 @@ class DashboardTests(unittest.TestCase):
         root.mkdir(parents=True, exist_ok=True); path = root / "events.jsonl"
         snapshot = self.native_snapshot()
         with path.open("w") as f:
+            f.write(json.dumps({"worker": {"event": "LIVE_SUBMIT_SENT", "state": "SUBMIT_SENT", "hash": "c" * 64}}) + "\n")
             f.write(json.dumps({"worker": {"event": "LIVE_CHAIN_STATUS", "state": "CHAIN_CONFIRMED", "hash": "c" * 64, "selected_chain": True, "blue_score": 100, "selected_tip_blue_score": 106}}) + "\n")
             filler = json.dumps({"worker": {"event": "AI_BLOCK_OBSERVED", "padding": "x" * 2048}}) + "\n"
             for _ in range(1200): f.write(filler)
             f.write(json.dumps({"worker": snapshot}) + "\n")
         follower = dashboard.TelemetryFollower(path); m = dashboard.DashboardModel()
         follower.bootstrap(m)
+        self.assertEqual(m.stats["submit_sent"], 1)
         self.assertEqual(m.stats["chain_observed"], 1)
         self.assertEqual(m.stats["chain_confirmed"], 1)
         self.assertEqual(m.native["monotonic_ns"], snapshot["monotonic_ns"])

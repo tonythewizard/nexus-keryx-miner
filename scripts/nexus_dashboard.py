@@ -473,12 +473,12 @@ class DashboardModel:
             token = (winner_lane, str(obj['nonce']))
             if token not in self._winner_seen:
                 self._winner_seen.add(token); self.gpu_winners[winner_lane] += 1
-        if (event in ("LIVE_SUBMIT_RESULT", "LIVE_H15_SUBMIT_RESULT", "LIVE_CHAIN_STATUS")
+        if (event in ("LIVE_SUBMIT_SENT", "LIVE_SUBMIT_RESULT", "LIVE_H15_SUBMIT_RESULT", "LIVE_CHAIN_STATUS")
                 and not (event != "LIVE_CHAIN_STATUS" and str(obj.get("mode", "")).upper() == "POOL")):
             state = str(obj.get("state", ""))
             identity = str(obj.get("hash", "")).lower()
             if re.fullmatch(r'[0-9a-f]{64}', identity):
-                if event in ('LIVE_SUBMIT_RESULT', 'LIVE_H15_SUBMIT_RESULT'):
+                if event != 'LIVE_CHAIN_STATUS':
                     self.last_submission_hash, self.last_submission_state = identity, state
                     if state in ('UNKNOWN_OUTCOME', 'UNKNOWN_AFTER_TIMEOUT', 'SUBMIT_SENT'):
                         if identity not in self._block_seen['chain_observed']:
@@ -504,8 +504,8 @@ class DashboardModel:
                     self._block_seen[key].add(identity); self.stats[key] += 1
                     lane = self._block_device.get(identity)
                     if lane in self.gpu_block_stats: self.gpu_block_stats[lane][key] += 1
-            if event in ("LIVE_SUBMIT_RESULT", "LIVE_H15_SUBMIT_RESULT"):
-                if state in ("SUBMIT_SENT", "RPC_ACKNOWLEDGED", "RPC_REJECTED", "UNKNOWN_AFTER_TIMEOUT"):
+            if event != "LIVE_CHAIN_STATUS":
+                if state in ("SUBMIT_SENT", "RPC_ACKNOWLEDGED", "RPC_REJECTED"):
                     count_once("submit_sent")
                 if state == "RPC_ACKNOWLEDGED": count_once("rpc_ack")
                 if state == "RPC_REJECTED": count_once("rpc_rejected")
@@ -961,7 +961,7 @@ def event_summary(obj):
     """Readable event details; prompts, payloads, certificates and secrets excluded."""
     event = str(obj.get("event", "OUTPUT"))
     fields = []
-    for key in ("state", "status", "request_id", "txid", "generation", "daa", "nonce", "stage", "reason", "reject_reason", "hash", "selected_chain", "availability", "pending", "duration_ms"):
+    for key in ("state", "status", "request_id", "txid", "generation", "daa", "nonce", "stage", "reason", "reject_reason", "transport_error", "hash", "selected_chain", "availability", "pending", "duration_ms"):
         value = obj.get(key)
         if value is None: continue
         text = str(value).replace("\n", " ").replace("\r", " ")
@@ -972,6 +972,12 @@ def event_summary(obj):
         fields.append(f"{key.replace('_', ' ')} {text[:100]}")
     if event in ("LIVE_TEMPLATE_PROFILE", "POM_V5_DISPATCH"):
         fields = [f"RPC {obj.get('grpc_request_ms', 0):.2f} ms", f"validation {obj.get('validation_ms', 0):.2f} ms"] if event == "LIVE_TEMPLATE_PROFILE" else [f"pad {obj.get('pad_tiles', 0)} tiles", f"batch {obj.get('batch', 0)}"]
+    if event == "JOB_REFRESH_PENDING" and obj.get("source") in ("new_block_template", "block_added", "empty_chain_notification"):
+        fields.append(str(obj["source"]))
+    if event in ("LIVE_TEMPLATE", "LIVE_TEMPLATE_PROFILE", "ESCROW_WATCHER_BLOCK", "JOB_REFRESH_PENDING"):
+        count = str(obj.get("events", ""))
+        if count.isascii() and count.isdecimal() and len(count) <= 20 and int(count) > 1:
+            fields.append(f"events {int(count)}")
     if event == "STARTUP_STATE": fields = [str(obj.get("state", "STARTUP")), str(obj.get("result", "UNKNOWN"))]
     return " · ".join(fields) or event.replace("_", " ")
 
@@ -982,6 +988,8 @@ def event_matches(event, selected, obj=None):
     event = event.upper()
     state = str(obj.get('state', '')).upper()
     if selected == 'SUBMIT':
+        if event == 'LIVE_SUBMIT_SENT':
+            return state == 'SUBMIT_SENT'
         if event in ('LIVE_SUBMIT_RESULT', 'LIVE_H15_SUBMIT_RESULT'):
             return state in ('RPC_ACKNOWLEDGED', 'RPC_REJECTED', 'UNKNOWN_AFTER_TIMEOUT', 'UNKNOWN_OUTCOME')
         if event == 'LIVE_CHAIN_STATUS':
@@ -1931,7 +1939,8 @@ def refresh_development_status(model, root):
 class TelemetryFollower:
     """Read a complete log session with bounded buffers, then drain bursts in batches."""
     history_markers = (b"NEXUS_TELEMETRY", b"STARTUP_STATE", b"NODE_INFO", b"NODE_NETWORK", b"SERVICE_STRIKE_POLL", b"AI_SERVICE_STATUS", b"AI_SERVICE_ERROR", b"AI_STARTUP_BACKFILL=", b"OPOI_RUNTIME=", b'"official_rust_verify"',
-                       b"AI_REQUEST_", b"AI_RESPONSE_", b"LIVE_SUBMIT_RESULT", b"LIVE_H15_SUBMIT_RESULT", b"LIVE_CHAIN_STATUS", b"ESCROW_CLAIM_SUBMISSION",
+                       b"AI_REQUEST_", b"AI_RESPONSE_", b"LIVE_SUBMIT_SENT", b"LIVE_SUBMIT_RESULT", b"LIVE_H15_SUBMIT_RESULT", b"LIVE_CHAIN_STATUS", b"ESCROW_CLAIM_SUBMISSION",
+                       b'"LIVE_TEMPLATE"', b'"ESCROW_WATCHER_BLOCK"',
                        b"AMD_LANE_STATE", b"AMD_CANDIDATE_VERIFIED", b"LIVE_CUDA_NONCE=PASS", b"LIVE_H15_CUDA_NONCE=PASS", b"NVIDIA_VULKAN_CANDIDATE_VERIFIED", b"POM_BACKEND_SELECTED")
     def __init__(self, path):
         self.path = Path(path).resolve()

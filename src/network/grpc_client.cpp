@@ -4,6 +4,7 @@
 #include "keryx/nexus/capture.hpp"
 #include "keryx/nexus/pipeline.hpp"
 #include "keryx/nexus/live_job_queue.hpp"
+#include "keryx/nexus/live_event_log.hpp"
 #include "keryx/nexus/node_stream_liveness.hpp"
 #include "keryx/nexus/opoi.hpp"
 #include "messages.grpc.pb.h"
@@ -363,6 +364,7 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
   JobPipeline pipeline;
   std::uint64_t templates_this_run = 0;
   unsigned backoff_ms = 250;
+  const bool verbose_events = verbose_live_event_logs() || capture_path || max_templates != 0;
 
   while (!stop_requested.load(std::memory_order_relaxed) &&
          (max_templates == 0 || templates_this_run < max_templates)) {
@@ -414,6 +416,20 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
     constexpr std::size_t backfill_inflight_limit = 32;
     std::uint64_t templates_received=0;
     std::uint64_t template_diagnostics_ns=0;
+    LiveEventLog template_log(verbose_events);
+    LiveEventLog new_template_refresh_log(verbose_events);
+    LiveEventLog empty_chain_refresh_log(verbose_events);
+    LiveEventLog block_added_refresh_log(verbose_events);
+    std::optional<std::pair<bool, bool>> template_status;
+    const auto log_refresh = [&](LiveEventLog &log, const char *source, bool coalesced) {
+      if (const auto count = log.record(monotonic_ns())) {
+        std::osyncstream(std::cout) << "JOB_REFRESH_PENDING source=" << source
+            << " coalesced=" << (coalesced ? "true" : "false")
+            << " generation=" << live_queue->current_generation().value_or(0)
+            << " lease_invalidated=false events=" << count << '\n' << std::flush;
+      }
+    };
+
 
     auto send = [&](const Request &request) {
       if(!silence_watchdog.begin_wait()) throw std::runtime_error("gRPC stream silence limit reached");
@@ -608,41 +624,48 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
           }
           const auto publish_end_ns=monotonic_ns();
           ++templates_this_run;
-          const auto fingerprint_start_ns=monotonic_ns();
-          const auto fingerprint = canonical_job_fingerprint(job.fields);
-          const auto fingerprint_end_ns=monotonic_ns();
-          const auto response_digest=blake3_digest(job.fields.response_wire.data(),
-                                                   job.fields.response_wire.size());
-          const auto response_digest_hex=hex(response_digest.data(),response_digest.size());
-          std::cout<<"{\"event\":\"LIVE_TEMPLATE_PROFILE\",\"generation\":"<<job.generation
-                   <<",\"request_sent_monotonic_ns\":"<<template_request_sent_ns
-                   <<",\"response_received_monotonic_ns\":"<<response_received_ns
-                   <<",\"validation_start_monotonic_ns\":"<<validation_start_ns
-                   <<",\"validation_end_monotonic_ns\":"<<validation_end_ns
-                   <<",\"publish_start_monotonic_ns\":"<<publish_start_ns
-                   <<",\"publish_end_monotonic_ns\":"<<publish_end_ns
-                   <<",\"fingerprint_start_monotonic_ns\":"<<fingerprint_start_ns
-                   <<",\"fingerprint_end_monotonic_ns\":"<<fingerprint_end_ns
-                   <<",\"grpc_request_ms\":"<<elapsed_ms(template_request_sent_ns,response_received_ns)
-                   <<",\"validation_ms\":"<<elapsed_ms(validation_start_ns,validation_end_ns)
-                   <<",\"publish_ms\":"<<elapsed_ms(publish_start_ns,publish_end_ns)
-                   <<",\"fingerprint_ms\":"<<elapsed_ms(fingerprint_start_ns,fingerprint_end_ns)<<"}\n"<<std::flush;
-          std::cout << "LIVE_TEMPLATE generation=" << job.generation
-                    << " disposition=" << (job.generation == 0 ? "ineligible" :
-                        (duplicate ? "canonical_duplicate" : "published"))
-                    << " fingerprint=" << fingerprint
-                    << " network=" << job.fields.network
-                    << " daa=" << job.fields.daa_score
-                    << " compact_target_bits=0x" << std::hex << job.fields.compact_target_bits << std::dec
-                    << " timestamp=" << job.fields.timestamp
-                    << " template_nonce=" << job.fields.template_nonce
-                    << " parents=" << job.fields.parent_hashes.size()
-                    << " header_hash_field_present=" << (!job.fields.header_hash_field.empty() ? "true" : "false")
-                    << " synced=" << (job.fields.node_synced ? "true" : "false")
-                    << " inference_challenge=" << (!job.fields.inference_challenge.empty() ? "present" : "absent")
-                    << " response_bytes=" << job.fields.response_wire.size()
-                    << " response_blake3=" << response_digest_hex
-                    << " lease=" << (job.generation == 0 ? "inactive" : "active") << '\n' << std::flush;
+          const auto status = std::pair(job.fields.node_synced, job.generation != 0);
+          const bool status_changed = template_status != status;
+          template_status = status;
+          if (const auto count = template_log.record(publish_end_ns, status_changed)) {
+            std::osyncstream log(std::cout);
+            const auto fingerprint_start_ns=monotonic_ns();
+            const auto fingerprint = canonical_job_fingerprint(job.fields);
+            const auto fingerprint_end_ns=monotonic_ns();
+            const auto response_digest=blake3_digest(job.fields.response_wire.data(),
+                                                     job.fields.response_wire.size());
+            const auto response_digest_hex=hex(response_digest.data(),response_digest.size());
+            log<<"{\"event\":\"LIVE_TEMPLATE_PROFILE\",\"generation\":"<<job.generation
+                     <<",\"request_sent_monotonic_ns\":"<<template_request_sent_ns
+                     <<",\"response_received_monotonic_ns\":"<<response_received_ns
+                     <<",\"validation_start_monotonic_ns\":"<<validation_start_ns
+                     <<",\"validation_end_monotonic_ns\":"<<validation_end_ns
+                     <<",\"publish_start_monotonic_ns\":"<<publish_start_ns
+                     <<",\"publish_end_monotonic_ns\":"<<publish_end_ns
+                     <<",\"fingerprint_start_monotonic_ns\":"<<fingerprint_start_ns
+                     <<",\"fingerprint_end_monotonic_ns\":"<<fingerprint_end_ns
+                     <<",\"grpc_request_ms\":"<<elapsed_ms(template_request_sent_ns,response_received_ns)
+                     <<",\"validation_ms\":"<<elapsed_ms(validation_start_ns,validation_end_ns)
+                     <<",\"publish_ms\":"<<elapsed_ms(publish_start_ns,publish_end_ns)
+                     <<",\"fingerprint_ms\":"<<elapsed_ms(fingerprint_start_ns,fingerprint_end_ns)
+                     <<",\"events\":"<<count<<"}\n";
+            log << "LIVE_TEMPLATE generation=" << job.generation
+                      << " disposition=" << (job.generation == 0 ? "ineligible" :
+                          (duplicate ? "canonical_duplicate" : "published"))
+                      << " fingerprint=" << fingerprint
+                      << " network=" << job.fields.network
+                      << " daa=" << job.fields.daa_score
+                      << " compact_target_bits=0x" << std::hex << job.fields.compact_target_bits << std::dec
+                      << " timestamp=" << job.fields.timestamp
+                      << " template_nonce=" << job.fields.template_nonce
+                      << " parents=" << job.fields.parent_hashes.size()
+                      << " header_hash_field_present=" << (!job.fields.header_hash_field.empty() ? "true" : "false")
+                      << " synced=" << (job.fields.node_synced ? "true" : "false")
+                      << " inference_challenge=" << (!job.fields.inference_challenge.empty() ? "present" : "absent")
+                      << " response_bytes=" << job.fields.response_wire.size()
+                      << " response_blake3=" << response_digest_hex
+                      << " lease=" << (job.generation == 0 ? "inactive" : "active") << " events=" << count << '\n' << std::flush;
+          }
           backoff_ms = 250;
           if (max_templates != 0 && templates_this_run >= max_templates) break;
         } else if (response.has_newblocktemplatenotification()) {
@@ -650,10 +673,7 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
           ++notification_epoch;
           if (live_queue) {
             const bool first = live_queue->begin_refresh();
-            std::cout << "JOB_REFRESH_PENDING source=new_block_template coalesced="
-                      << (first ? "false" : "true")
-                      << " generation=" << live_queue->current_generation().value_or(0)
-                      << " lease_invalidated=false\n" << std::flush;
+            log_refresh(new_template_refresh_log, "new_block_template", !first);
           } else {
             pipeline.invalidate();
           }
@@ -675,8 +695,8 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
               live_queue->invalidate_for_virtual_chain_change();
               std::cout << "JOB_INVALIDATED source=virtual_chain_changed reason=selected_parent_chain_changed lease_invalidated=true\n" << std::flush;
             } else {
-              (void)live_queue->begin_refresh();
-              std::cout<<"JOB_REFRESH_PENDING source=empty_chain_notification lease_invalidated=false\n"<<std::flush;
+              const bool first = live_queue->begin_refresh();
+              log_refresh(empty_chain_refresh_log, "empty_chain_notification", !first);
             }
           } else {
             pipeline.invalidate();
@@ -708,10 +728,7 @@ int run_client(const std::string &endpoint, const std::string &pay_address,
           ++notification_epoch;
           if (live_queue) {
             const bool first = live_queue->begin_refresh();
-            std::cout << "JOB_REFRESH_PENDING source=block_added coalesced="
-                      << (first ? "false" : "true")
-                      << " generation=" << live_queue->current_generation().value_or(0)
-                      << " lease_invalidated=false\n" << std::flush;
+            log_refresh(block_added_refresh_log, "block_added", !first);
           } else {
             pipeline.invalidate();
           }
