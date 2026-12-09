@@ -588,6 +588,56 @@ class DashboardTests(unittest.TestCase):
         m.ingest(json.dumps(snapshot)); self.assertEqual(m.wallet["notice"], "copied")
         self.assertEqual(m.escrow_metrics["delegation"], "VALID")
 
+    def worker_wallet_fixture(self):
+        model = dashboard.DashboardModel()
+        snapshot = self.native_snapshot()
+        snapshot["wallet"] = {"authorization": "AUTHORIZED", "verification": "VALID",
+                              "payout_address": "keryx:" + "p" * 61, "escrow_public_key": "a" * 64}
+        model.ingest(json.dumps(snapshot))
+        return model, snapshot["wallet"]
+
+    def check_local_wallet_status(self, model, payload):
+        result = subprocess.CompletedProcess([], 3 if payload["authorization"] == "INVALID" else 0,
+                                             stdout=json.dumps(payload))
+        with mock.patch.object(dashboard.subprocess, "run", return_value=result) as run:
+            dashboard.load_wallet_status(model)
+        self.assertEqual(run.call_args.args[0][-1], "status")
+
+    def test_wallet_status_reports_unavailable_certificate(self):
+        model, worker = self.worker_wallet_fixture()
+        self.check_local_wallet_status(model, {"authorization": "INVALID", "verification": "FAILED",
+                                               "payout_address": "N/A", "escrow_public_key": "N/A"})
+        self.assertEqual(model.wallet.pop("ui_error"),
+                         "Local certificate status unavailable; worker identity retained")
+        self.assertEqual(model.wallet, worker)
+
+    def test_wallet_status_reports_different_identity(self):
+        model, worker = self.worker_wallet_fixture()
+        for field, value in (("payout_address", "keryx:" + "q" * 61), ("escrow_public_key", "b" * 64)):
+            with self.subTest(field=field):
+                self.check_local_wallet_status(model, {**worker, field: value})
+                self.assertEqual(model.wallet.pop("ui_error"),
+                                 "Local certificate config differs from active worker; active payout retained")
+                self.assertEqual(model.wallet, worker)
+
+    def test_wallet_status_reports_invalid_certificate_for_matching_identity(self):
+        model, worker = self.worker_wallet_fixture()
+        self.check_local_wallet_status(model, {**worker, "authorization": "INVALID", "verification": "FAILED"})
+        self.assertEqual(model.wallet.pop("ui_error"),
+                         "Local certificate validation failed; worker identity retained")
+        self.assertEqual(model.wallet, worker)
+
+    def test_wallet_status_clears_previous_warning_after_valid_check(self):
+        for failure in ({"payout_address": "N/A"}, {"escrow_public_key": "b" * 64},
+                        {"authorization": "INVALID", "verification": "FAILED"}):
+            with self.subTest(failure=failure):
+                model, worker = self.worker_wallet_fixture()
+                model.wallet["notice"] = "copied"
+                self.check_local_wallet_status(model, {**worker, **failure})
+                self.assertIn("ui_error", model.wallet)
+                self.check_local_wallet_status(model, worker)
+                self.assertEqual(model.wallet, {**worker, "notice": "copied"})
+
     def test_arrow_navigation_event_filters_and_responsive_frame_bounds(self):
         self.assertEqual(dashboard.select_page(9, 7), 0)
         self.assertEqual(dashboard.select_page(dashboard.curses.KEY_LEFT, 0), 7)

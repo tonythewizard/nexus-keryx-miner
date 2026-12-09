@@ -717,20 +717,35 @@ def gpu_sample() -> str:
 def load_wallet_status(model: DashboardModel) -> None:
     """Read current local wallet authorization without exposing cert/key material."""
     helper = Path(__file__).with_name("nexus_wallet_authorization.py")
+    mismatch = 'Local certificate config differs from active worker; active payout retained'
+    unavailable = 'Local certificate status unavailable; worker identity retained'
+    invalid = 'Local certificate validation failed; worker identity retained'
+    if model.wallet.get('ui_error') in (mismatch, unavailable, invalid):
+        model.wallet.pop('ui_error')
     try:
         result = subprocess.run([sys.executable, "-B", str(helper), "status"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, check=False, timeout=8)
-        payload = json.loads(result.stdout) if result.stdout else {}
-        if isinstance(payload, dict) and payload.get("authorization") in ("AUTHORIZED", "INVALID"):
-            if model.mining_payout:
-                if payload.get('payout_address') != model.mining_payout or payload.get('escrow_public_key') != model.wallet.get('escrow_public_key'):
-                    model.wallet['ui_error'] = 'Local certificate config differs from active worker; active payout retained'
-            else: model.wallet = {**model.wallet, **payload}
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict) or payload.get("authorization") not in ("AUTHORIZED", "INVALID"):
+            raise ValueError("unexpected certificate status")
+        if not model.mining_payout:
+            model.wallet = {**model.wallet, **payload}
+            return
+        payout = payload.get('payout_address')
+        pubkey = payload.get('escrow_public_key')
+        if not payout or payout == 'N/A' or not pubkey or pubkey == 'N/A':
+            model.wallet['ui_error'] = unavailable
+        elif payout != model.mining_payout or pubkey != model.wallet.get('escrow_public_key'):
+            model.wallet['ui_error'] = mismatch
+        elif payload['authorization'] == 'INVALID':
+            model.wallet['ui_error'] = invalid
     except (OSError, ValueError, subprocess.SubprocessError):
-        if model.mining_payout: model.wallet['ui_error'] = 'Local certificate status unavailable; worker identity retained'
-        else: model.wallet = {**model.wallet, "authorization": "UNKNOWN",
-                             "verification": "UNKNOWN", "error": "local status unavailable"}
+        if model.mining_payout:
+            model.wallet['ui_error'] = unavailable
+        else:
+            model.wallet = {**model.wallet, "authorization": "UNKNOWN",
+                            "verification": "UNKNOWN", "error": "local status unavailable"}
 
 
 def import_wallet_certificate(stdscr, model: DashboardModel) -> None:
